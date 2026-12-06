@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.24)
+project(challenge08 LANGUAGES CXX CUDA)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CUDA_STANDARD 17)
+add_executable(data_layout main.cu)
