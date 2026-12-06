@@ -1,0 +1,13 @@
+#include <cuda_runtime.h>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+#include <cmath>
+#include <algorithm>
+#define CK(x) do { cudaError_t e=(x); if(e!=cudaSuccess){std::fprintf(stderr,"%s\n",cudaGetErrorString(e));std::exit(1);} } while(0)
+struct Point{float x,y,z;}; constexpr int TILE=32; struct Tile{float x[TILE],y[TILE],z[TILE];};
+__global__ void aos(const Point*p,float*y,int n){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n){Point v=p[i];y[i]=v.x*v.x+v.y*v.y+v.z*v.z;}}
+__global__ void soa(const float*x,const float*y,const float*z,float*out,int n){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)out[i]=x[i]*x[i]+y[i]*y[i]+z[i]*z[i];}
+__global__ void aosoa(const Tile*p,float*y,int n){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n){int t=i/TILE,l=i%TILE;y[i]=p[t].x[l]*p[t].x[l]+p[t].y[l]*p[t].y[l]+p[t].z[l]*p[t].z[l];}}
+template<class F> float time_ms(F f){cudaEvent_t a,b;CK(cudaEventCreate(&a));CK(cudaEventCreate(&b));f();CK(cudaDeviceSynchronize());CK(cudaEventRecord(a));for(int k=0;k<100;k++)f();CK(cudaEventRecord(b));CK(cudaEventSynchronize(b));float ms;CK(cudaEventElapsedTime(&ms,a,b));cudaEventDestroy(a);cudaEventDestroy(b);return ms/100;}
+int main(int argc,char**argv){int n=argc>1?std::max(1,std::atoi(argv[1])):(1<<20),blocks=(n+255)/256,nt=(n+TILE-1)/TILE;std::vector<Point> hp(n);std::vector<float>x(n),y(n),z(n),ref(n),out(n);std::vector<Tile> ht(nt);for(int i=0;i<n;i++){float v=(i%997-498)*.01f;hp[i]={v,v+.2f,v-.3f};x[i]=hp[i].x;y[i]=hp[i].y;z[i]=hp[i].z;ref[i]=x[i]*x[i]+y[i]*y[i]+z[i]*z[i];ht[i/TILE].x[i%TILE]=x[i];ht[i/TILE].y[i%TILE]=y[i];ht[i/TILE].z[i%TILE]=z[i];}Point *dp;Tile*dt;float *dx,*dy,*dz,*dout;CK(cudaMalloc(&dp,n*sizeof(Point)));CK(cudaMalloc(&dt,nt*sizeof(Tile)));CK(cudaMalloc(&dx,n*4));CK(cudaMalloc(&dy,n*4));CK(cudaMalloc(&dz,n*4));CK(cudaMalloc(&dout,n*4));CK(cudaMemcpy(dp,hp.data(),n*sizeof(Point),cudaMemcpyHostToDevice));CK(cudaMemcpy(dt,ht.data(),nt*sizeof(Tile),cudaMemcpyHostToDevice));CK(cudaMemcpy(dx,x.data(),n*4,cudaMemcpyHostToDevice));CK(cudaMemcpy(dy,y.data(),n*4,cudaMemcpyHostToDevice));CK(cudaMemcpy(dz,z.data(),n*4,cudaMemcpyHostToDevice));auto run=[&](const char*name,auto f){float ms=time_ms(f);CK(cudaMemcpy(out.data(),dout,n*4,cudaMemcpyDeviceToHost));float err=0;for(int i=0;i<n;i++)err=std::max(err,std::fabs(out[i]-ref[i]));std::printf("%s: %.4f ms, max_abs_error %.7g\n",name,ms,err);};run("AoS",[&]{aos<<<blocks,256>>>(dp,dout,n);});run("SoA",[&]{soa<<<blocks,256>>>(dx,dy,dz,dout,n);});run("AoSoA",[&]{aosoa<<<blocks,256>>>(dt,dout,n);});cudaFree(dp);cudaFree(dt);cudaFree(dx);cudaFree(dy);cudaFree(dz);cudaFree(dout);}
