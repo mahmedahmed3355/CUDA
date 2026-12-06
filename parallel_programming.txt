@@ -1,0 +1,2930 @@
+PARALLEL PROGRAMMING PATTERNS FOR CUDA  (revised edition)
+Key Techniques in CUDA Parallel Programming
+The following techniques are categorized according to their primary functions.
+1. Work Distribution Techniques
+Technique	Function
+Grid / Blocks / Threads	Divide and distribute workloads across the GPU.
+Grid-Stride Loop	Distribute data processing across a fixed number of threads.
+Tiling	Divide data into smaller tiles to improve memory utilization.
+Coalesced Memory Access	Optimize how threads access memory to achieve efficient memory transactions.
+
+2. Memory & Data Exchange Techniques
+Technique	Function
+Global Memory	Store data accessible across the GPU.
+Shared Memory	Enable data sharing between threads within the same block.
+Registers	Store fast, thread-local data.
+Warp Shuffle	Exchange values directly between threads within the same warp.
+Constant / Texture Memory	Provide specialized memory types optimized for specific access patterns and use cases.
+
+3. Synchronization & Execution Control Techniques
+Technique	Function
+__syncthreads()	Synchronize threads within a block.
+Atomic Operations	Perform atomic updates on shared data while preventing race conditions on the targeted memory location.
+CUDA Events	Measure execution time and establish dependencies between operations.
+CUDA Streams	Organize GPU operations for sequential or overlapping execution, depending on dependencies and hardware capabilities.
+
+
+
+
+
+Legend:  ✏️ = corrected / completed     🆕 = new
+INDEX  (line numbers of this file)
+    0. Common Helpers Used in the Code 🆕                                     line 22
+    1. Transformation (Map)                                                  line 103
+    ATOMIC OPERATIONS                                                        line 396
+    2. Reduction                                                             line 509
+    3. Prefix Sum (Scan)                                                     line 911
+    4. Stencil                                                               line 1281
+    5. Histogram                                                             line 1577
+    6. Gather and Scatter                                                    line 1695
+    7. Compaction (Filtering)                                                line 1816
+    8. Sorting ✏️ (completed)                                                line 2010
+    9. Matrix Multiplication (Tiling) ✏️ (completed)                         line 2231
+    10. Sparse and Graph Algorithms ✏️ (completed)                           line 2444
+    11. Matrix Transpose 🆕                                                   line 2650
+    12. Segmented Reduction and Segmented Scan 🆕                             line 2696
+    13. Row-wise Reductions for AI: Softmax and LayerNorm 🆕                  line 2738
+    14. Collective Communication: All-Reduce 🆕 (bridge to distributed training) line 2813
+    15. Summary Tables 🆕                                                     line 2849
+
+0. Common Helpers Used in the Code 🆕
+    All code in this file assumes the helpers below (put them in one header, e.g. common.cuh).
+    Compile:   nvcc -O3 -arch=native -lineinfo file.cu -o app        (add -lcublas / -lcusparse / -lnccl when used)
+
+        #include <cstdio>
+        #include <cstdlib>
+        #include <climits>
+        #include <cmath>
+        #include <cuda_runtime.h>
+
+        #define CUDA_CHECK(call)                                                    \
+            do {                                                                    \
+                cudaError_t err_ = (call);                                          \
+                if (err_ != cudaSuccess) {                                          \
+                    fprintf(stderr, "CUDA error %s at %s:%d\n",                     \
+                            cudaGetErrorString(err_), __FILE__, __LINE__);          \
+                    exit(EXIT_FAILURE);                                             \
+                }                                                                   \
+            } while (0)
+
+        // after every launch:  kernel<<<g, b>>>(...);  CUDA_CHECK(cudaGetLastError());
+
+        constexpr unsigned FULL_MASK = 0xffffffffu;
+
+        // Sum over the 32 lanes of a warp. Butterfly (xor) pattern: EVERY lane gets the result.
+        __device__ __forceinline__ float warpReduceSum(float v) {
+            for (int offset = 16; offset > 0; offset >>= 1)
+                v += __shfl_xor_sync(FULL_MASK, v, offset);
+            return v;
+        }
+
+        __device__ __forceinline__ float warpReduceMax(float v) {
+            for (int offset = 16; offset > 0; offset >>= 1)
+                v = fmaxf(v, __shfl_xor_sync(FULL_MASK, v, offset));
+            return v;
+        }
+
+        // Sum over a whole block. blockDim.x must be a multiple of 32 (max 1024). Result is valid in ALL threads.
+        // Every thread of the block must call it (it contains __syncthreads).
+        __device__ float blockReduceSum(float v) {
+            __shared__ float warpSums[32];
+            int lane = threadIdx.x & 31;
+            int warp = threadIdx.x >> 5;
+            v = warpReduceSum(v);                         // 1. reduce inside each warp
+            if (lane == 0) warpSums[warp] = v;            // 2. one value per warp
+            __syncthreads();
+            int numWarps = blockDim.x >> 5;
+            v = (threadIdx.x < numWarps) ? warpSums[lane] : 0.0f;
+            if (warp == 0) v = warpReduceSum(v);          // 3. first warp reduces the warp totals
+            if (threadIdx.x == 0) warpSums[0] = v;
+            __syncthreads();
+            v = warpSums[0];                              // 4. broadcast
+            __syncthreads();                              // so warpSums can be reused by the next call
+            return v;
+        }
+
+        // GPU timer based on CUDA events
+        struct GpuTimer {
+            cudaEvent_t start, stop;
+            GpuTimer()  { cudaEventCreate(&start); cudaEventCreate(&stop); }
+            ~GpuTimer() { cudaEventDestroy(start); cudaEventDestroy(stop); }
+            void  begin(cudaStream_t s = 0) { cudaEventRecord(start, s); }
+            float end(cudaStream_t s = 0) {                       // returns milliseconds
+                cudaEventRecord(stop, s);
+                cudaEventSynchronize(stop);
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, start, stop);
+                return ms;
+            }
+        };
+
+    How to judge a memory-bound kernel:
+        Achieved bandwidth (GB/s) = bytes read and written / time (s) / 1e9
+        Compare it with the peak bandwidth of your GPU. 70–90% of peak is very good for a streaming kernel.
+    Work and Span (used for every algorithm below):
+        Work W(N) = the total number of operations done by all threads together.
+        Span S(N) = the length of the longest chain of steps that must happen one after another (the time with unlimited processors).
+        A good parallel algorithm is work-efficient (W close to the best sequential algorithm) and has a small span (for example O(log N)).
+    Correctness first: test every kernel against a CPU reference, run compute-sanitizer, then profile with Nsight Compute.
+
+Parallel Programming Patterns:
+1. Transformation (Map)
+    Definition:  Transformation means applying the same operation to each element in an array. Each thread processes one or more elements independently.
+    Example: Add 10 to every element in an array.     output[i] = input[i] + 10;
+    How to say it:   "Each thread processes an element and produces a new output."
+    Main idea: Each output element depends only on its corresponding input element.
+        This makes Transformation an embarrassingly parallel problem.
+        🆕 Complexity: Work = O(N), Span = O(1). Every element is independent.
+  Main Challenges
+    There are several challenges when implementing Transformation on a GPU.
+        Challenge 1: Work Distribution
+            Problem: How can we distribute millions of elements across GPU threads?
+        Challenge 2: Different Input Sizes
+            Problem: The number of input elements may be larger than the number of launched threads.
+                For example:
+                - Input elements: 1,000,000.
+                - Launched threads: 65,536.
+                A single thread may need to process multiple elements.
+                Solution: Use a Grid-Stride Loop.
+        Challenge 3: Global Memory Bandwidth
+                Problem: Reading and writing data can take more time than performing the actual calculation.
+                For a simple float transformation:
+                    output[i] = input[i] + 10.0f;
+                    Each element requires:
+                    - 4 bytes to read.
+                    - 4 bytes to write.
+                    Therefore:   Bytes = N * 8
+                    For one million float elements, the minimum logical data traffic is 8 MB.
+                    Solution: Improve memory access efficiency and reduce unnecessary memory transfers.
+        Challenge 4: Uncoalesced Memory Access
+               Problem: Threads in a warp may access scattered memory addresses.
+                    This can require more memory transactions and waste bandwidth.
+                Solution: Use Coalesced Memory Access.
+                Consecutive threads should normally access nearby memory locations.
+        Challenge 5: Kernel Launch Overhead
+                Problem: Launching many small kernels can add significant overhead.
+                Solution: Use Kernel Fusion when multiple operations can safely be combined into one kernel.
+        Challenge 6: Too Many Memory Instructions
+                Problem: Each thread may execute separate load and store instructions for individual values.
+                Solution: Consider Vectorized Memory Access, when alignment and data layout allow it.
+        Challenge 7: Unnecessary Synchronization and Data Sharing
+                Problem: Using Shared Memory or synchronization when threads do not need to share data can add overhead.
+                Solution: Keep independent transformations simple. Use shared memory only when there is useful data reuse.
+    
+  TRANSFORMATION IMPLEMENTATION METHODS
+        Method 1: One Thread Per Element
+            Best starting point
+            Idea    Each thread processes exactly one array element.
+        __global__ void transform(const float* input,float* output,int N) {
+            int idx = blockIdx.x * blockDim.x+ threadIdx.x;
+            if (idx < N) {
+                output[idx] = input[idx] + 10.0f;
+            }
+        }
+        How it works
+            1. Each thread calculates its global index.
+            2. It checks whether the index is valid.
+            3. It reads one input element.
+            4. It performs the transformation.
+            5. It writes one output element.
+        Advantages
+            - Simple implementation.
+            - Easy to debug.
+            - Easy to understand.
+            - Good baseline for performance testing.
+         Limitations
+            - Requires a suitable grid configuration.
+            - Does not automatically handle multiple elements per thread.
+            - Performance still depends on memory access efficiency.
+         When should I use it?
+            Use it as the first implementation for most simple element-wise operations.
+    Method 2: Grid-Stride Loop
+        Flexible work distribution
+        Idea Each thread processes multiple elements using a fixed stride.
+
+    Implementation
+        __global__ void transform(const float* input,float* output,int N) {
+            int idx = blockIdx.x * blockDim.x+ threadIdx.x;
+            int stride = blockDim.x * gridDim.x;
+            for (int i = idx; i < N; i += stride) {
+                output[i] = input[i] + 10.0f;
+            }
+        }
+
+    How it works
+        Assume:
+            Grid size: 2 blocks
+            Threads per block: 256
+            Total threads: 512
+            Stride: 512
+
+    Thread 5 processes:
+        Element 5
+        Element 517
+        Element 1029
+        Element 1541
+    ...
+    It continues until the index reaches the array boundary.
+
+    Advantages
+        - Handles arrays of different sizes.
+        - Allows a fixed-size grid to process large datasets.
+        - Gives each thread more work.
+        - Can reduce the number of blocks needed.
+    Limitations
+        - Does not automatically improve performance.
+        - Too much work per thread may increase register pressure.
+        - A poorly selected grid size may reduce GPU utilization.
+    When should I use it?
+        Use it when you want flexible work distribution or when each thread should process multiple elements.
+        Performance: It can be similar to, better than, or worse than one-thread-per-element. Benchmark both.
+    🆕 Choosing the grid size for a grid-stride loop
+        int numSMs;
+        cudaDeviceGetAttribute(&numSMs, cudaDevAttrMultiProcessorCount, 0);
+        int perSM;                                                     // how many blocks of 256 threads fit on one SM
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&perSM, transform, 256, 0);
+        transform<<<numSMs * perSM, 256>>>(d_in, d_out, N);            // fill the GPU exactly once, then loop
+        A simpler rule that works well: blocks = numSMs * 4 … numSMs * 32. Benchmark a few values.
+
+    Method 3: Memory Coalescing
+    High priority optimization
+    Idea Make neighboring threads access nearby memory locations.
+    Good access pattern
+        Thread 0 → input[0]
+        Thread 1 → input[1]
+        Thread 2 → input[2]
+        Thread 3 → input[3]
+    Poor access pattern
+        Thread 0 → input[0]
+        Thread 1 → input[1000]
+        Thread 2 → input[2000]
+        Thread 3 → input[3000]
+
+    Why does it matter?
+        The GPU combines memory requests from threads in a warp into memory transactions.
+        Scattered accesses may require more transactions than necessary.
+        For example, on compute capability 6.0 and later, a warp accessing 32 adjacent 4-byte values can be serviced by four 32-byte transactions when the accesses are properly aligned.
+
+    Advantages
+        - Better use of global memory bandwidth.
+        - Fewer unnecessary memory transfers.
+        - Often one of the most important optimizations for element-wise kernels.
+    When should I use it?
+        Whenever threads access arrays, tensors, or matrices, especially when memory bandwidth is the bottleneck.
+
+    Method 4: Vectorized Memory Access
+            Advanced memory optimization
+            Idea Load or store multiple adjacent values using vector types.
+        Instead of:
+            float a = input[i];
+            float b = input[i + 1];
+            float c = input[i + 2];
+            float d = input[i + 3];
+
+        We can consider:
+            float4 values;
+            A float4 contains four float values.
+        🆕 Implementation (with tail handling)
+        __global__ void transform_vec4(const float* __restrict__ input,
+                                       float* __restrict__ output, int N) {
+            int idx    = blockIdx.x * blockDim.x + threadIdx.x;
+            int stride = blockDim.x * gridDim.x;
+            int N4     = N / 4;                                    // number of complete float4 groups
+            const float4* in4  = reinterpret_cast<const float4*>(input);
+            float4*       out4 = reinterpret_cast<float4*>(output);
+            for (int i = idx; i < N4; i += stride) {
+                float4 v = in4[i];                                 // one 16-byte load instead of four 4-byte loads
+                v.x += 10.0f;  v.y += 10.0f;  v.z += 10.0f;  v.w += 10.0f;
+                out4[i] = v;                                       // one 16-byte store
+            }
+            for (int i = N4 * 4 + idx; i < N; i += stride)         // tail: the last N % 4 elements
+                output[i] = input[i] + 10.0f;
+        }
+        Requirement: input and output must be 16-byte aligned. Pointers returned by cudaMalloc are aligned (at least 256 bytes),
+        but an offset pointer such as (d_in + 1) is NOT aligned to 16 bytes.
+        __restrict__ tells the compiler that input and output do not overlap, so it can reorder loads and use the read-only cache.
+
+        Advantages
+            - May reduce the number of load/store instructions.
+            - Can improve memory instruction efficiency.
+            - Can improve performance for suitable data layouts.
+        Challenges
+            - Correct alignment is required.
+            - The array size may not be divisible by four.
+            - The compiler may already optimize scalar accesses.
+            - Vectorization can increase register usage.
+        When should I use it?
+            Use it when memory access is already well organized and profiling shows that vectorized access may improve performance.
+        Important: A float4 declaration does not guarantee a particular machine instruction or a faster kernel. Inspect the generated code and benchmark it.
+
+    Method 5: Kernel Fusion
+        Useful for multi-stage pipelines
+        Idea  Combine multiple operations into one kernel.
+
+        Before fusion
+        // Kernel 1
+        temp[i] = input[i] + 10;
+
+        // Kernel 2
+        output[i] = temp[i] * 2;
+        This requires an intermediate array.
+
+        After fusion output[i] = (input[i] + 10) * 2;
+        🆕 Fused kernel
+        __global__ void add_then_scale(const float* __restrict__ in, float* __restrict__ out, int N) {
+            int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i < N) out[i] = (in[i] + 10.0f) * 2.0f;            // the intermediate value stays in a register
+        }
+        Traffic: unfused = read in + write temp + read temp + write out = 16N bytes;  fused = 8N bytes.
+        For a memory-bound pipeline this is up to 2× faster, and the temp array is not needed at all.
+
+        Advantages
+            - Fewer kernel launches.
+            - Less intermediate global memory traffic.
+            - Less temporary memory usage.
+            - May improve pipeline performance.
+        Limitations
+            - The fused kernel may use more registers.
+            - The larger kernel may have lower occupancy.
+            - Fusion is not always beneficial.
+        When should I use it?
+            Use it when consecutive operations have compatible indexing and can be combined without creating excessive resource pressure.
+
+    Method 6: Shared Memory
+        Idea Shared Memory is a fast on-chip memory shared by threads within the same block.
+
+        Why use it?
+            Suppose many threads need the same input data.
+            Instead of repeatedly loading the same values from global memory, a block can load them into shared memory and reuse them.
+
+        Advantages
+            - Reduces repeated global memory accesses.
+            - Enables efficient data reuse.
+            - Useful for tiled algorithms.
+        Limitations
+            - Limited capacity.
+            - Requires explicit data management.
+            - May require synchronization.
+            - Can reduce occupancy if too much shared memory is allocated.
+        When should I use it?
+            Use it when multiple threads reuse the same data, such as:
+                - Image processing.
+                - Convolution.
+                - Matrix multiplication.
+                - Stencil operations.
+        For simple output[i] = input[i] + 10, shared memory is usually unnecessary.
+
+    Method 7: CUDA Streams
+        Idea  Streams allow CUDA operations to be ordered independently, and can enable overlapping data transfers and kernel execution when the hardware and dependencies allow it.
+        Example:
+            cudaMemcpyAsync(d_input,h_input,size,cudaMemcpyHostToDevice,stream);
+            transform<<<blocks, threads, 0, stream>>>(d_input,d_output,N);
+            cudaMemcpyAsync(h_output,d_output,size,cudaMemcpyDeviceToHost,stream );
+        Advantages
+            - Can overlap data transfer and computation.
+            - Can improve pipeline throughput.
+            - Useful for processing multiple batches.
+        Limitations
+            - Does not guarantee concurrency.
+            - Pinned host memory is generally needed for effective asynchronous host-device transfers.
+            - Dependencies and buffer management must be correct.
+        When should I use it?
+            Use streams when you process multiple batches and can overlap copying one batch with computing another.
+        🆕 Multi-batch pipeline (the copy of one chunk overlaps the computation of another)
+        const int NS = 4;
+        cudaStream_t s[NS];
+        for (int k = 0; k < NS; k++) cudaStreamCreateWithFlags(&s[k], cudaStreamNonBlocking);
+        // h_in and h_out MUST be pinned:  cudaMallocHost(&h_in, bytes);  otherwise the copies are not truly asynchronous
+        int chunk = (N + NS - 1) / NS;
+        for (int k = 0; k < NS; k++) {
+            int off = k * chunk;
+            int n   = min(chunk, N - off);
+            if (n <= 0) break;
+            size_t b = (size_t)n * sizeof(float);
+            cudaMemcpyAsync(d_in + off,  h_in + off,  b, cudaMemcpyHostToDevice, s[k]);
+            transform<<<(n + 255) / 256, 256, 0, s[k]>>>(d_in + off, d_out + off, n);
+            cudaMemcpyAsync(h_out + off, d_out + off, b, cudaMemcpyDeviceToHost, s[k]);
+        }
+        cudaDeviceSynchronize();
+        for (int k = 0; k < NS; k++) cudaStreamDestroy(s[k]);
+        Check the overlap in Nsight Systems: copies of stream k+1 should run under the kernel of stream k.
+
+    ✏️ Summary: Transformation methods
+        Method	                            Expected performance	                                        Best use
+        One Thread Per Element	        Excellent baseline	                                            Simple element-wise operations
+        Grid-Stride Loop	            Similar or better, workload-dependent	                        Large arrays and flexible grids
+        Coalesced Access	            Essential for high bandwidth	                                Sequential memory access
+        Vectorized Access	            Can improve throughput	                                        Aligned contiguous data
+        Kernel Fusion	                Can significantly reduce overhead	                            Multiple consecutive operations
+        Shared Memory	                Useful only with data reuse	                                    Repeated access to shared data
+        CUDA Streams	                Improves pipeline throughput when overlap is possible	        Multiple batches and transfers
+
+Embarrassingly Parallel
+Embarrassingly parallel means a problem can be divided into many independent tasks that can run in parallel without communicating or synchronizing with each other.
+
+
+  ==>ATOMIC OPERATIONS
+Important CUDA synchronization technique
+    1. What is an Atomic Operation?
+         Definition An atomic operation is an operation that completes as one indivisible update. Other threads cannot interrupt that update and cause a lost update.
+
+    Atomics are useful when multiple threads need to modify the same memory location.
+        The problem: Race Condition
+            Imagine 4 threads updating the same counter.
+                counter++;      // really 3 steps: read counter → add 1 → write counter
+                Thread A reads 5, thread B reads 5, both write 6 → one update is lost (the result should be 7).
+            The solution: atomicAdd         atomicAdd(&counter, 1);
+                            Now each update is atomic.
+        2. How does atomicAdd work?
+                Syntax: atomicAdd(address, value);
+            - address: The memory location to update.
+            - value: The value to add.
+            Example: atomicAdd(&counter, 10);
+                If the old value is 5, the new value becomes 15.
+                An important detail: atomicAdd returns the old value stored at the address.
+        3. Common Atomic Operations
+            Operation	Purpose
+            atomicAdd	Add a value
+            atomicSub	Subtract a value
+            atomicMax	Store the maximum value
+            atomicMin	Store the minimum value
+            atomicExch	Exchange values
+            atomicCAS	Compare and swap
+            atomicAnd	Bitwise AND
+            atomicOr	Bitwise OR
+            atomicXor	Bitwise XOR
+            atomicInc	Increment with a limit
+            atomicDec	Decrement with a limit
+            ✏️ Notes on the table:
+            - atomicInc(addr, limit):  old = *addr;  *addr = (old >= limit) ? 0 : old + 1.   It WRAPS to 0, it does not stop at the limit.
+            - atomicDec(addr, limit):  *addr = (old == 0 || old > limit) ? limit : old - 1.
+            - atomicMax, atomicMin, atomicAnd, atomicOr, atomicXor, atomicInc, atomicDec work on INTEGER types only.
+              For float max/min use an atomicCAS loop (below).
+            - atomicAdd supports int, unsigned int, unsigned long long, float, double (compute capability 6.0+), __half2 and __nv_bfloat162.
+            - Every atomic returns the OLD value. This is how a thread reserves a unique slot:
+                  int pos = atomicAdd(&count, 1);   out[pos] = x;
+            - Scope variants: atomicAdd_block (only the block must see it, cheaper) and atomicAdd_system (visible to the CPU and other GPUs).
+            - Atomics on shared memory are much faster than on global memory (native hardware support since Maxwell).
+        🆕 Building any atomic with atomicCAS: float atomicMax
+            __device__ float atomicMaxFloat(float* addr, float value) {
+                int* addrAsInt = reinterpret_cast<int*>(addr);
+                int old = *addrAsInt, assumed;
+                do {
+                    assumed = old;
+                    if (__int_as_float(assumed) >= value) break;              // already larger: nothing to do
+                    old = atomicCAS(addrAsInt, assumed, __float_as_int(value));
+                } while (assumed != old);                                      // another thread changed it first: retry
+                return __int_as_float(old);
+            }
+            Pattern: read → compute the new value → CAS → retry if the value changed in between.
+        4. Why can Atomics be Slow?
+            Problem: Contention
+                Imagine one million threads executing:
+                All threads update the same address.
+            The hardware must preserve the atomic update semantics.
+            This creates contention.
+                Important concept:
+                    More threads do not always mean more performance.
+                    If all threads compete for the same memory location, the atomic operation can become a bottleneck.
+                Atomic performance example
+                Suppose we want to calculate the sum of one million elements.
+            Approach A — One Atomic Per Element
+                    atomicAdd(&global_sum, input[i]);
+            Approach B — One Atomic Per Block
+                    Each block calculates a local sum first:
+                        float block_sum = ...;
+                        Then one thread in that block performs:
+                        atomicAdd(&global_sum, block_sum);
+                        This technique is called Hierarchical Reduction with Atomics.
+                            It is often much more efficient because it reduces contention.
+            🆕 Code: one atomic per block
+                __global__ void sum_atomic_per_block(const float* __restrict__ in, float* out, int N) {
+                    float v = 0.0f;
+                    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N; i += blockDim.x * gridDim.x)
+                        v += in[i];                              // 1. thread-local accumulation in a register
+                    v = blockReduceSum(v);                       // 2. block reduction (0. Common Helpers)
+                    if (threadIdx.x == 0) atomicAdd(out, v);     // 3. ONE atomic per block
+                }
+                // host:  cudaMemset(d_out, 0, sizeof(float));   sum_atomic_per_block<<<numSMs * 4, 256>>>(d_in, d_out, N);
+            🆕 Warp-aggregated atomics: one atomic per warp instead of one per thread
+                __device__ int atomicAggInc(int* counter) {
+                    unsigned mask = __activemask();               // lanes that reached this point together
+                    int lane   = threadIdx.x & 31;
+                    int leader = __ffs(mask) - 1;                 // lowest active lane
+                    int base   = 0;
+                    if (lane == leader) base = atomicAdd(counter, __popc(mask));   // reserve slots for all active lanes
+                    base = __shfl_sync(mask, base, leader);       // share the start position
+                    return base + __popc(mask & ((1u << lane) - 1));               // + my rank among the active lanes
+                }
+                Used for queues and compaction (sections 7 and 10). Cooperative Groups version: cg::coalesced_threads().
+            ✏️ 5. When Should I Use Atomics?
+                    Atomics are useful when multiple threads may update the same location.
+
+                    Common applications:
+                    Application	Why Atomics Are Useful
+                        Histogram	Multiple threads update the same bin
+                        Graph Processing	Multiple threads update shared node information
+                        Counters	Many threads increment one counter
+                        Sparse Algorithms	Multiple threads may write to the same output location
+                        Reduction	Threads combine partial results
+                        Work Queues	Threads reserve positions in shared queues
+                Are Atomics useful in simple Transformation?
+                                Usually, no.
+                Remember: Use Atomics to solve a real data conflict, not simply because they are available.
+
+
+
+
+
+2. Reduction
+    Definition: Reduction combines many input values into a smaller number of results, usually one final value.
+    Example: Calculate the sum of all elements in an array.  sum = input[0] + input[1] + input[2] + ...;
+    How to say it:  "Many threads work together to calculate one result, such as the sum of an array."
+    Reduction is not limited to addition. It can use different operations:
+        - Sum
+        - Product
+        - Minimum
+        - Maximum
+        - Logical AND / OR
+        - Custom associative operations
+    2. What Problems Does Reduction Solve?
+        Problem 1: Sequential Dependency
+            A sequential implementation:
+                The problem is that each addition depends on the previous result.
+                This creates a long sequential dependency chain and prevents us from fully utilizing GPU parallelism.
+            Solution: Parallel Tree Reduction
+                Instead of adding elements one by one, we combine multiple pairs simultaneously.
+        Problem 2: Race Conditions
+            Consider multiple threads updating the same variable:
+                Two threads may read the same old value and overwrite each other's updates.
+                This causes a Race Condition, specifically a lost update.
+            Solution 1: Atomic Operations
+                Atomic addition ensures that each update to the shared counter happens atomically.
+                However, thousands of threads updating the same memory location can create significant contention.
+            Solution 2: Partial Reductions
+                Instead of allowing every thread to update the same global variable:
+                1. Each thread calculates a local sum.
+                2. Threads within a block combine their local sums.
+                3. Each block writes one partial sum.
+                4. A later stage combines the partial sums.
+                This significantly reduces the number of global atomic operations or eliminates them entirely when using a multi-stage approach.
+
+            Problem 3: Global Synchronization
+                CUDA provides:
+                    __syncthreads();
+                    This synchronizes threads within the same block.
+                    However, a normal CUDA kernel does not provide a general grid-wide barrier that synchronizes all blocks.
+                    This creates a challenge when the final result depends on every block completing its work.
+                Solution: Multi-Stage Reduction
+                    Use multiple kernels:
+                        1. The first kernel calculates partial sums.
+                        2. The second kernel reduces the partial sums.
+                        3. Additional stages can be used if the number of partial results is still large.
+                    When kernels are launched in the same CUDA stream, execution ordering ensures that the second kernel runs after the first kernel completes.
+                ✏️ Two more solutions (both covered in your earlier notes):
+                    - Cooperative Groups grid sync: launch with cudaLaunchCooperativeKernel and call grid.sync() between the stages.
+                      All blocks must be resident on the GPU at the same time, so the grid size is limited by occupancy.
+                    - "Last block" pattern (one kernel, no grid barrier): each block writes its partial sum, calls __threadfence(),
+                      then increments an atomic counter. The block that sees the final count knows that all others have finished,
+                      and it reduces the partial sums (code in Strategy 8 below).
+
+            Problem 4: Memory Bandwidth
+                Reduction performs relatively little arithmetic compared with the amount of data it reads.
+                For a float array:
+                    - Each element requires 4 bytes.
+                    - A sum reduction reads approximately 4N bytes.  ✏️
+                    - The final output is only one value.
+                For large arrays, memory movement can become the main performance bottleneck.
+            Solutions:
+                - Memory coalescing.
+                - Thread-local accumulation.
+                - Register-based accumulation.
+                - Shared memory for block-level aggregation.
+                - Reducing unnecessary global memory writes.
+        Problem 5: Numerical Accuracy
+            Floating-point addition is not perfectly associative.
+        Mathematically:
+            (a+b)+c = a+(b+c)
+            But floating-point arithmetic can produce slightly different results depending on the addition order.
+            Parallel Reduction changes the order of operations, so its result may differ slightly from sequential CPU summation.
+        Solutions:
+        - Use double when higher precision is required and the performance cost is acceptable.
+        - Use pairwise or tree-based summation.
+        - Use compensated summation, such as Kahan summation, when appropriate.
+        - Use numerical tolerances in correctness tests instead of requiring exact floating-point equality.  
+        ✏️ Determinism: with float atomicAdd the result depends on the order in which blocks arrive, and that order can change from
+           run to run, so the last digits can change between runs. If you need bit-identical results (tests, debugging,
+           reproducible training), use a multi-stage reduction with a fixed order instead of float atomics.
+     
+    3. Where Is Reduction Used?
+            Reduction is widely used in GPU computing, scientific computing, and AI workloads.
+                Application	Reduction                   operation
+                Array summation	                        Sum
+                Tensor statistics	                    Mean
+                Finding extreme values	                Min / Max
+                Vector similarity	                    Dot Product
+                Vector magnitude	                    L2 Norm
+                Neural network training	                Loss aggregation
+                Softmax	                                Sum of exponential values
+                Layer Normalization	                    Mean and Variance
+                Distributed training	                Gradient aggregation
+
+     4. Reduction Implementation Strategies
+            Strategy 1: Naive Atomic Reduction
+                    This is a simple baseline implementation.   
+            How it works:
+                    - Each thread reads one input element.
+                    - Each thread performs an atomic addition.
+                    - All threads update the same global output.
+            What does it improve?
+                    - Prevents lost updates.
+                    - Allows multiple threads to contribute safely to one result.
+            Main limitations:
+                    - High atomic contention.
+                    - Many threads compete for the same memory address.
+                    - Performance can degrade significantly for large inputs.
+           When should we use it?
+                    - Small workloads.
+                    - Simple correctness baselines.
+                    - Situations with limited contention.
+                    The output must be initialized to zero before launching the kernel, and all updates must complete before reading the result.
+            🆕 Code
+                __global__ void reduce_atomic_naive(const float* in, float* out, int N) {
+                    int i = blockIdx.x * blockDim.x + threadIdx.x;
+                    if (i < N) atomicAdd(out, in[i]);          // N atomics on ONE address → maximum contention
+                }
+          Strategy 2: Shared Memory Tree Reduction
+                    This is a classical block-level reduction strategy.
+                        Each thread loads a value into shared memory. Threads then cooperate to combine these values.
+                    How it works:
+                        1. Each thread loads one input value.
+                        2. Each thread stores its value in shared memory.
+                        3. __syncthreads() ensures all threads have completed their writes.
+                        4. Threads combine values in a tree structure.
+                        5. The number of active values is reduced by half at each stage.
+                        6. Thread 0 writes the block's partial sum to global memory.
+                            Example with eight threads:
+                                Stage	Active values
+                                Initial	8
+                                Stride = 4	4
+                                Stride = 2	2
+                                Stride = 1	1
+                   What does it improve?
+                        - Reduces global memory updates.
+                        - Reduces atomic contention.
+                        - Uses fast shared memory for local aggregation.
+                        - Exposes parallelism through tree reduction.
+                  Limitations:
+                        - Synchronization adds overhead.
+                        - Each block produces an independent partial sum.
+                        - Another stage is needed to combine block results.
+                        - This simple implementation assumes a power-of-two block size.
+                  For arbitrary block sizes, the algorithm must handle irregular sizes or use suitable padding and indexing logic.
+                  🆕 Code (sequential addressing + first add during load; blockDim.x = power of two)
+                    __global__ void reduce_shared_tree(const float* __restrict__ in, float* __restrict__ partial, int N) {
+                        extern __shared__ float sdata[];
+                        unsigned tid = threadIdx.x;
+                        unsigned i   = blockIdx.x * blockDim.x * 2 + threadIdx.x;
+                        float v = 0.0f;                                   // 0 = identity value for sum
+                        if (i < N)              v  = in[i];
+                        if (i + blockDim.x < N) v += in[i + blockDim.x]; // each thread adds 2 elements while loading
+                        sdata[tid] = v;
+                        __syncthreads();
+                        for (unsigned s = blockDim.x / 2; s > 0; s >>= 1) {
+                            if (tid < s) sdata[tid] += sdata[tid + s];    // active threads are contiguous → no divergence
+                            __syncthreads();
+                        }
+                        if (tid == 0) partial[blockIdx.x] = sdata[0];
+                    }
+                    // launch: int blocks = (N + 2 * 256 - 1) / (2 * 256);
+                    //         reduce_shared_tree<<<blocks, 256, 256 * sizeof(float)>>>(d_in, d_partial, N);
+                  🆕 The classic optimization steps (Mark Harris, "Optimizing Parallel Reduction in CUDA")
+                    Step  Version                          Problem it fixes
+                    1     Interleaved addressing           Baseline: if (tid % (2*s) == 0) → heavy warp divergence, and % is slow
+                    2     Interleaved, strided index       index = 2*s*tid removes divergence but causes shared-memory bank conflicts
+                    3     Sequential addressing            s goes from blockDim/2 down to 1, tid < s → no divergence, no bank conflicts
+                    4     First add during load            Half of the threads were idle in the first step; now each adds 2 values while loading
+                    5     Unroll the last warp             When s <= 32 only one warp works: no __syncthreads needed (today: warp shuffle)
+                    6     Complete unrolling (templates)   Block size known at compile time → loop overhead disappears
+                    7     Multiple elements per thread     Grid-stride accumulation: fewer blocks, more independent loads in flight
+                    Measure every step in GB/s and compare with peak bandwidth; the final version gets close to peak.
+
+          Strategy 3: Warp Shuffle Reduction
+                A modern NVIDIA GPU warp typically contains 32 threads.
+                Warp shuffle instructions allow threads within the same warp to exchange register values without explicitly storing those values in shared memory.
+            How it works:
+                1. Each thread holds a value in a register.
+                2. Threads exchange values using warp shuffle instructions.
+                3. Each participating thread combines its value with another thread's value.
+                4. The reduction progresses through multiple stages.
+           What does it improve?
+                - Reduces shared memory usage within a warp.
+                - Reduces the need for block-wide synchronization.
+                - Uses register-level data exchange.
+            Challenges:
+                - Correct active-thread masks are required.
+                - A full-warp mask is appropriate only when all 32 lanes participate as expected.
+                - Partial warps require careful handling.
+                - Warp shuffle is not a general replacement for all synchronization operations.
+            When multiple warps participate in a block, an additional method is needed to combine their results.
+            🆕 Code: warpReduceSum in "0. Common Helpers".
+                __shfl_down_sync(mask, v, offset): lane i receives v from lane i + offset → after the loop only lane 0 has the full sum.
+                __shfl_xor_sync(mask, v, offset):  butterfly exchange → after the loop ALL 32 lanes have the full sum.
+
+        Strategy 4: Hybrid Reduction
+            This combines:
+                    Warp Shuffle + Shared Memory
+                    It is a common and important design for efficient block-level reduction.
+
+            The process:
+                1. Each warp performs a local reduction using warp shuffle.
+                2. One thread from each warp writes its result to shared memory.
+                3. The block synchronizes.
+                4. One warp loads the partial results.
+                5. That warp performs another reduction using shuffle.
+                6. One thread writes the final block partial sum.
+            What does it improve?
+                - Uses registers and warp shuffle within each warp.
+                - Uses shared memory only for communication between warps.
+                - Reduces the number of block-wide barriers compared with a basic shared-memory tree implementation.
+            🆕 Code: blockReduceSum in "0. Common Helpers" is exactly this design (2 barriers instead of log2(blockDim)).
+
+        Strategy 5: Multi-Block / Multi-Stage Reduction
+            For very large arrays, using only one block is insufficient to exploit the GPU's parallel processing capacity.
+            Instead, distribute the input across many blocks.
+                Stage 1: Partial Reduction
+                        Each block calculates its own partial sum.
+                Stage 2: Final Reduction
+                        A second kernel combines the partial sums.
+                    This is a simplified example. If the number of partial sums exceeds the capacity of the second-stage block, additional stages or a larger grid are needed.
+
+            What does it improve?
+                - Utilizes multiple SMs.
+                - Supports very large inputs.
+                - Reduces global atomic contention.
+                - Separates local aggregation from final aggregation.
+            Trade-offs:
+                - Additional kernel launches.
+                - Intermediate global memory writes and reads.
+                - More complex orchestration.
+            🆕 Code: two-stage reduction (deterministic, no atomics)
+                __global__ void reduce_stage(const float* __restrict__ in, float* __restrict__ out, int N) {
+                    float v = 0.0f;
+                    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N; i += blockDim.x * gridDim.x)
+                        v += in[i];
+                    v = blockReduceSum(v);
+                    if (threadIdx.x == 0) out[blockIdx.x] = v;
+                }
+                // host
+                int blocks = 1024;                                    // <= 1024 so that stage 2 fits in one block
+                reduce_stage<<<blocks, 256>>>(d_in, d_partial, N);    // stage 1: N values → 1024 values
+                reduce_stage<<<1, 1024>>>(d_partial, d_out, blocks);  // stage 2: 1024 values → 1 value
+                // same stream → stage 2 starts only after stage 1 has finished
+        Strategy 6: Grid-Stride Loop + Local Accumulation
+                Instead of assigning exactly one element to each thread, each thread can process multiple elements.
+            How it works:
+                    - Each thread processes multiple elements.
+                    - Each thread accumulates its values in a local register.
+                    - The threads perform a block-level reduction afterward.
+                What does it improve?
+                    - Allows each thread to process more work.
+                    - Helps control the number of blocks.
+                    - Reduces the number of values that need to participate in the block reduction.
+                Challenges:
+                    - Too much local work can increase register pressure.
+                    - Higher register usage may reduce occupancy.
+                    - Grid and block sizes must be tuned experimentally.
+                    Grid-stride loops are a workload distribution strategy, not a guaranteed performance improvement.
+                🆕 Code: the loop at the start of reduce_stage above is this strategy.
+        Strategy 7: Vectorized Loads
+                A thread can load multiple values together instead of loading one scalar at a time.
+                For example, using float4:
+                What does it improve?
+                    - May reduce the number of load instructions.
+                    - May improve memory access efficiency.
+                    - Can help utilize memory bandwidth more effectively.
+               Challenges:
+                    - Proper memory alignment is required.
+                    - Input sizes may not be multiples of four.
+                    - Remaining elements must be handled separately.
+                    - Vectorized access does not guarantee faster machine instructions or better performance.
+              When should we use it?
+                     When data alignment and layout are suitable, and profiling indicates that memory loading is a performance bottleneck.
+              🆕 Code (replace the accumulation loop; in must be 16-byte aligned)
+                    const float4* in4 = reinterpret_cast<const float4*>(in);
+                    int idx = blockIdx.x * blockDim.x + threadIdx.x, stride = blockDim.x * gridDim.x;
+                    float v = 0.0f;
+                    for (int i = idx; i < N / 4; i += stride) { float4 a = in4[i]; v += (a.x + a.y) + (a.z + a.w); }
+                    for (int i = (N / 4) * 4 + idx; i < N; i += stride) v += in[i];      // tail
+        🆕 Strategy 8: Single-Pass "Last Block" Reduction
+                __device__ unsigned int blocksDone = 0;
+                __global__ void reduce_single_pass(const float* __restrict__ in, float* partial, float* out, int N) {
+                    float v = 0.0f;
+                    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N; i += blockDim.x * gridDim.x)
+                        v += in[i];
+                    v = blockReduceSum(v);
+                    __shared__ bool amLast;
+                    if (threadIdx.x == 0) {
+                        partial[blockIdx.x] = v;
+                        __threadfence();                                   // make partial[] visible to all other blocks first
+                        unsigned ticket = atomicAdd(&blocksDone, 1u);
+                        amLast = (ticket == gridDim.x - 1);
+                    }
+                    __syncthreads();
+                    if (amLast) {                                          // only the block that finished last
+                        float s = 0.0f;
+                        for (int i = threadIdx.x; i < gridDim.x; i += blockDim.x)
+                            s += ((volatile float*)partial)[i];            // volatile: read the fresh values from memory
+                        s = blockReduceSum(s);
+                        if (threadIdx.x == 0) { *out = s; blocksDone = 0; } // reset the counter for the next launch
+                    }
+                }
+                What does it improve? One launch, no grid barrier, fixed summation order → deterministic.
+        🆕 Strategy 9: Library Baseline (CUB / Thrust)
+                #include <cub/cub.cuh>
+                void* d_temp = nullptr;  size_t tempBytes = 0;
+                cub::DeviceReduce::Sum(d_temp, tempBytes, d_in, d_out, N);   // 1st call: only asks how much temp memory is needed
+                cudaMalloc(&d_temp, tempBytes);
+                cub::DeviceReduce::Sum(d_temp, tempBytes, d_in, d_out, N);   // 2nd call: does the reduction
+                Thrust:  float s = thrust::reduce(thrust::device, d_in, d_in + N, 0.0f);
+                Always compare your own kernel with CUB: it is the "speed of light" reference.
+    5. Atomic Operations in Reduction
+            There are three common approaches.
+            Strategy	                                    How it works	                                            Main limitation
+            Atomic per Thread	                        Every thread updates the global result	                        High contention
+            Atomic per Warp	                            Each warp reduces locally, then performs one atomic update	    Warp-level coordination
+            Atomic per Block	                        Each block reduces locally, then performs one atomic update	    Contention between blocks
+        Instead of every thread performing an atomic operation, only one thread per block performs it.
+        This can significantly reduce the number of atomic operations.
+        When should we use Atomic Final Reduction?
+            - When the number of blocks is relatively small.
+            - When an additional kernel launch would cost more than the atomic contention.
+            - When profiling shows that contention is acceptable.
+        When should we use Multi-Stage Reduction?
+            - When the number of blocks is large.
+            - When global atomic contention becomes a bottleneck.
+            - When a staged aggregation approach performs better.
+        There is no universally best strategy. Benchmarking determines the best choice.
+
+    6. Common Reduction Errors and Their Solutions
+            Error	                                                    Why it happens	                            Solution
+            Race Condition	                Multiple threads update the same variable without protection	Atomic operations or partial reduction
+            Missing Synchronization	        A thread reads data before other threads finish writing	        Use __syncthreads() where required
+            Out-of-Bounds Access	        The last block may access beyond N	                            Check idx < N
+            Incorrect Padding	            Invalid elements participate in the reduction	                Use the correct identity value
+            Invalid Shuffle Mask	        The mask does not represent participating lanes	                Use a correct active-thread mask
+            Non-Power-of-Two Size	        The algorithm assumes a regular number of threads	            Support irregular sizes or pad correctly
+            Floating-Point Differences	    The order of addition changes	                                Use appropriate tolerances or higher precision
+            Atomic Contention	            Too many threads update the same location	                    Use local, warp, or block-level aggregation
+            Uninitialized Output	        The output contains an undefined initial value	                Initialize output before execution
+            Register Pressure	            Each thread stores too many intermediate values	                Reduce local workload or tune the design
+
+            Identity Values   An identity value is a value that does not change the result of an operation.
+            ✏️ Examples of identity values:
+                Sum = 0     Product = 1     Min = +∞ (FLT_MAX / INT_MAX)     Max = −∞ (-FLT_MAX / INT_MIN)
+                AND = all bits 1 (0xffffffff)     OR = 0     XOR = 0
+                Use the identity for padding and for threads with idx >= N, so they do not change the result.
+     7. Reduction Optimization Strategies
+        The best implementation depends on input size, hardware architecture, data type, and performance requirements.
+        Input / Requirement	                    Recommended starting strategy
+        Small input	                        Warp-level or block-level reduction
+        Medium input	                    Warp Shuffle + Shared Memory
+        Large input	                        Grid-Stride + Hybrid Block Reduction + Multi-Stage Reduction
+        Low contention	                    Atomic Final Reduction may be suitable
+        High contention	                    Multi-Stage Reduction
+        High numerical accuracy	            Higher precision or compensated summation
+
+        These are starting points, not fixed rules. The final choice must be validated through benchmarking.
+
+    ✏️ 8. Complete Reduction Execution Pipeline
+            A common optimized design combines several techniques:
+                 Global Memory
+                       |
+                       v
+              Grid-Stride Loading
+                       |
+                       v
+            Thread Local Accumulation
+                   (Registers)
+                       |
+                       v
+              Warp Shuffle Reduction
+                       |
+                       v
+            Shared Memory Aggregation
+                 (Across Warps)
+                       |
+                       v
+                 Block Partial Sum
+                       |
+                       v
+           Multi-Stage Reduction
+                       OR
+              Atomic Final Reduction
+                       |
+                       v
+                  Final Result
+
+        ✏️ 9. Key Concepts to Remember
+            1. Reduction: Combines multiple values into fewer results.
+            2. Tree Reduction: Reduces sequential dependency depth using parallel stages.
+            3. Atomic Operations: Prevent lost updates when multiple threads modify shared data.
+            4. Shared Memory: Enables fast aggregation within a block.
+            5. Warp Shuffle: Exchanges register values between lanes in a warp.
+            6. Hybrid Reduction: Combines warp shuffle and shared memory.
+            7. Multi-Stage Reduction: Combines partial results across multiple blocks.
+            8. Grid-Stride Loop: Allows each thread to process multiple elements.
+            9. Vectorized Loads: May improve memory access efficiency.
+            10. Numerical Accuracy: Parallel floating-point operations may produce slightly different results.
+            11. 🆕 Complexity: Work O(N), Span O(log N).
+
+3. Prefix Sum (Scan)
+    Definition:  Prefix Sum calculates the cumulative sum of elements. Each output element contains the sum of all previous elements, including the current one.
+    Example:    Input:  [2, 3, 4, 1]        Output: [2, 5, 9, 10]
+    How to say it:  "Each output element contains the sum of all input elements up to its position."
+    ✏️ Scan works with any ASSOCIATIVE operator (it does not need to be commutative):
+            Addition.
+            Multiplication.
+            Minimum.
+            Maximum.
+            Logical AND / OR.
+    Inclusive Scan and Exclusive Scan
+        A. Inclusive Scan:Each element in the output includes the corresponding element from the input.
+            Input:           [2, 3, 4, 1, 5]
+            Inclusive Scan:  [2, 5, 9, 10, 15]
+        B. Exclusive Scan  : Each element in the output aggregates only the preceding elements, excluding the current element.
+            Input:           [2, 3, 4, 1, 5]
+            Exclusive Scan:  [0, 2, 5, 9, 10]
+    3. What Problems Does Prefix Sum Solve?
+            Problem 1: Sequential Dependency
+                        The problem is that each element depends on the previous result.
+            Solution: Parallel Scan Algorithms
+                    Instead of calculating each element based on the one preceding it, we use algorithms that distribute addition operations across parallel stages.
+                    The goal is to shorten the chain of sequential dependencies and allow threads to execute in parallel.
+            Problem 2: Variable-Length Output Allocation
+                    Each thread generates a different number of results.
+            Solution: Exclusive Prefix Sum
+                    Calculating offsets for distributing write locations in memory.
+            Problem 3: Stream Compaction
+                    We have an array, and we want to keep the elements that satisfy a certain condition.
+                    ✏️ Example:
+                        Input: [5, 12, 3, 20, 15, 7, 30]            Condition: value > 10
+                        ✏️ Mark the accepted elements:
+                            Flags: [0, 1, 0, 1, 1, 0, 1]
+                        ✏️ Exclusive scan of the flags:
+                            Offsets: [0, 0, 1, 1, 2, 3, 3]
+                        Each accepted element will use its own offset as the location for writing:
+                            Output: [12, 20, 15, 30]
+            Problem 4: Parallel Work Distribution
+                    We distribute elements or tasks of varying sizes across threads or blocks.
+                Prefix Sum helps us calculate:
+                    - The start of each group within a buffer.
+                    - The number of elements preceding each element.
+                    - The boundaries of each partition.
+                    - The write locations in output arrays.
+    4. Where Is Prefix Sum Used?
+            Application	                            How Scan is used
+            Stream Compaction	                Calculate output positions for selected elements
+            Radix Sort	                        Calculate positions of elements in buckets
+            Parallel Sorting	                Determine output offsets
+            Sparse Matrix Operations	        Build row offsets and sparse structures
+            Histogram Processing	            Calculate bucket positions
+            Graph Algorithms	                Build adjacency offsets and frontier locations
+            Variable-Length Allocation	        Reserve non-overlapping output ranges
+            Parallel Partitioning	            Calculate partition boundaries
+
+    5. Prefix Sum Implementation Strategies
+        Strategy 1: Sequential Scan
+                How it works:
+                    - A single thread reads all elements.
+                    - It calculates the cumulative sum.
+                    - It writes the result for each element.
+                What does it improve?
+                    This is not a performance optimization; rather, it serves as a simple, correct baseline for comparison.
+                Limitations:
+                    - There is no actual parallelism.
+                    - Each element depends on the preceding one.
+                    - Performance is very poor with large datasets.
+               When to use it?
+                    - As a reference implementation.
+                    - For verifying the correctness of results.
+                    - For very small datasets where the overhead of launching a parallel kernel is not justified.
+
+        Strategy 2: Hillis-Steele Scan
+                This is one of the classic algorithms for a parallel scan.
+                The concept is that each thread begins with a value from the input; in each step, 
+                it adds its current value to the value of another thread located at a specific distance away.
+            What does it improve?
+                - It reveals parallelism in the calculation of cumulative results.
+                - It reduces reliance on sequential loop execution.
+                - It is easy to understand and implement as an educational example.
+            When to use it?
+                - To understand the concept of a Parallel Scan.
+                - As an educational reference.
+                - In certain small-scale scenarios or applications that benefit from a simple implementation—provided this is supported by performance measurements.
+            ✏️ Important: Hillis-Steele needs DOUBLE BUFFERING (ping-pong). In a step, thread i reads x[i - offset] while thread
+               i - offset may be writing its new value at the same time → race condition. Use two buffers and swap them each step
+               (or read into a register, __syncthreads(), then write).
+            🆕 Complexity: Work = O(N log N), Span = O(log N): only log2(N) steps, but every step processes about N elements.
+            🆕 Code (one block, inclusive scan, n <= blockDim.x <= 1024)
+                __global__ void scan_hillis_steele(const int* in, int* out, int n) {
+                    extern __shared__ int temp[];                    // 2 * n ints = two buffers
+                    int tid = threadIdx.x;
+                    int pout = 0, pin = 1;
+                    temp[pout * n + tid] = (tid < n) ? in[tid] : 0;
+                    __syncthreads();
+                    for (int offset = 1; offset < n; offset <<= 1) {
+                        pout = 1 - pout;  pin = 1 - pout;            // swap the buffers
+                        int v = temp[pin * n + tid];
+                        if (tid >= offset) v += temp[pin * n + tid - offset];
+                        temp[pout * n + tid] = v;                    // write to the OTHER buffer → no race
+                        __syncthreads();
+                    }
+                    if (tid < n) out[tid] = temp[pout * n + tid];
+                }
+                // launch: scan_hillis_steele<<<1, n, 2 * n * sizeof(int)>>>(d_in, d_out, n);
+
+        Strategy 3: Blelloch Scan
+            This is a very important algorithm because it utilizes a tree structure to achieve a work-efficient scan.
+            Unlike the Hillis-Steele algorithm—which calculates cumulative results directly at each stage—the Blelloch algorithm employs two phases:
+                1. Up-Sweep (Reduce).
+                2. Down-Sweep (Distribute Prefixes).
+            What does it improve?
+                - Achieves O(N) total work.  ✏️
+                - Uses a balanced tree structure.
+                - Efficiently calculates exclusive prefixes.
+                - Avoids the extra work of Hillis-Steele.
+           Challenges:
+                - More complex than Hillis-Steele.
+                - Requires careful indexing.
+                - Tree stages need synchronization.
+                - Classic implementation often assumes a power-of-two number of elements.
+                - Padding and irregular input handling require special care.
+          When to use it?
+                - When implementing work-efficient parallel scan.
+                - When building block-level Scan algorithms.
+                - When you need a strong foundation for more advanced multi-block algorithms.
+          🆕 Complexity: Work = O(N) (about 2N additions), Span = O(2 log N).
+          🆕 Worked example (n = 8): input [3 1 7 0 4 1 6 3]
+                Up-sweep (partial sums up the tree):  [3 4 7 7 4 5 6 9] → [3 4 7 11 4 5 6 14] → [3 4 7 11 4 5 6 25]
+                Set the last element to 0 (identity): [3 4 7 11 4 5 6 0]
+                Down-sweep (left child ← parent, right child ← parent + old left):
+                                                      [3 4 7 0 4 5 6 11] → [3 0 7 4 4 11 6 16] → [0 3 4 11 11 15 16 22]
+                Result = exclusive scan ✓
+          🆕 Code (one block, exclusive scan of n = 2 * blockDim.x elements, n = power of two, with bank-conflict padding)
+                #define LOG_NUM_BANKS 5
+                #define CONFLICT_FREE_OFFSET(i) ((i) >> LOG_NUM_BANKS)       // one padding slot every 32 elements
+                __global__ void scan_blelloch(const int* in, int* out, int n) {
+                    extern __shared__ int temp[];                         // n + n/32 ints
+                    int tid = threadIdx.x;
+                    int ai = tid, bi = tid + n / 2;
+                    temp[ai + CONFLICT_FREE_OFFSET(ai)] = in[ai];
+                    temp[bi + CONFLICT_FREE_OFFSET(bi)] = in[bi];
+                    int offset = 1;
+                    for (int d = n >> 1; d > 0; d >>= 1) {                // up-sweep (reduce)
+                        __syncthreads();
+                        if (tid < d) {
+                            int a = offset * (2 * tid + 1) - 1;
+                            int b = offset * (2 * tid + 2) - 1;
+                            a += CONFLICT_FREE_OFFSET(a);
+                            b += CONFLICT_FREE_OFFSET(b);
+                            temp[b] += temp[a];
+                        }
+                        offset <<= 1;
+                    }
+                    if (tid == 0) temp[n - 1 + CONFLICT_FREE_OFFSET(n - 1)] = 0;   // identity at the root
+                    for (int d = 1; d < n; d <<= 1) {                     // down-sweep
+                        offset >>= 1;
+                        __syncthreads();
+                        if (tid < d) {
+                            int a = offset * (2 * tid + 1) - 1;
+                            int b = offset * (2 * tid + 2) - 1;
+                            a += CONFLICT_FREE_OFFSET(a);
+                            b += CONFLICT_FREE_OFFSET(b);
+                            int t   = temp[a];
+                            temp[a] = temp[b];
+                            temp[b] += t;
+                        }
+                    }
+                    __syncthreads();
+                    out[ai] = temp[ai + CONFLICT_FREE_OFFSET(ai)];
+                    out[bi] = temp[bi + CONFLICT_FREE_OFFSET(bi)];
+                }
+                // launch: scan_blelloch<<<1, n / 2, (n + n / 32) * sizeof(int)>>>(d_in, d_out, n);
+          ✏️ Bank conflicts: in the tree the indices a and b are multiples of large powers of two, so many threads of a warp hit the same
+             shared-memory bank (2-way, 4-way … up to 32-way conflicts). One padding slot every 32 elements (CONFLICT_FREE_OFFSET)
+             moves them to different banks. A famous interview question.
+
+      Strategy 4: Warp-Level Scan Using Shuffle
+                We don’t want just a single result; we want each thread to maintain its own prefix sum.
+           How it works:
+                1. Each lane begins with its own value.
+                2. In the first stage, it adds its value to the value from the preceding lane.
+                3. In the second stage, it uses a distance (offset) of 2.
+                4. Subsequently, it uses a distance of 4.
+                5. This continues up to a distance of 16.
+                Ultimately, each lane holds an inclusive prefix sum within the warp.
+
+           What does it improve?
+                - It utilizes registers instead of shared memory for communication within a warp.
+                - It reduces the need for block-wide synchronization.
+                - It is well-suited for implementing a fast scan operation within a warp.
+           Challenges:
+                - You must account for the active mask.
+                - You must handle warp boundaries.
+                - You must ensure that the participants in the scan are connected as expected.
+                - You cannot assume that all threads within a block are participating in the same warp scan.
+           🆕 Code (inclusive scan inside one warp)
+                __device__ __forceinline__ int warpInclusiveScan(int v) {
+                    int lane = threadIdx.x & 31;
+                    for (int offset = 1; offset < 32; offset <<= 1) {
+                        int n = __shfl_up_sync(FULL_MASK, v, offset);   // value from lane - offset
+                        if (lane >= offset) v += n;                      // lanes 0..offset-1 keep their value
+                    }
+                    return v;                                            // exclusive scan = v - original value
+                }
+
+      Strategy 5: Block-Level Scan
+            If a block contains multiple warps, their results must be combined.
+            A common strategy is as follows:
+                1. Each warp performs a warp-level scan.
+                2. The last lane in each warp writes its warp total to shared memory.
+                3. Synchronize the warps.
+                4. Compute the prefix sum of the warp totals.
+                5. Each warp adds the prefix sum of the preceding warps to its own local result.
+            What does it improve?
+                - It expands the scan operation from a single warp to an entire block.
+                - It reduces shared memory usage, as shared memory is primarily used to aggregate warp totals.
+                - It leverages "warp shuffle" operations internally.
+           Main challenges:
+                - Synchronization between warps.
+                - Handling partial warps.
+                - Correctly calculating warp totals.
+                - Sequencing the execution stages.
+           🆕 Code (inclusive scan of a whole block; blockDim.x multiple of 32; every thread must call it)
+                __device__ int blockInclusiveScan(int v, int& blockTotal) {
+                    __shared__ int warpSums[32];
+                    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+                    int numWarps = blockDim.x >> 5;
+                    v = warpInclusiveScan(v);                        // 1. scan inside each warp
+                    if (lane == 31) warpSums[warp] = v;              // 2. the last lane holds the warp total
+                    __syncthreads();
+                    if (warp == 0) {                                 // 3. scan the warp totals
+                        int w = (lane < numWarps) ? warpSums[lane] : 0;
+                        warpSums[lane] = warpInclusiveScan(w);
+                    }
+                    __syncthreads();
+                    if (warp > 0) v += warpSums[warp - 1];           // 4. add the totals of all previous warps
+                    blockTotal = warpSums[numWarps - 1];
+                    __syncthreads();                                 // warpSums can be reused by the next call
+                    return v;
+                }
+
+     Strategy 6: Multi-Block / Device-Wide Scan
+            Important strategies for handling very large arrays:
+            The problem: A single block cannot perform a scan operation on all elements of an array, and blocks do not have access to a global barrier within a standard kernel.
+            A common solution is to divide the work into stages.
+            Stage 1: Local Block Scan
+                Each block performs a scan on its own assigned portion of the array.
+            Stage 2: Scan Block Totals
+            Stage 3: Add Block Prefixes
+        What does it improve?
+            - Allows for the processing of large arrays.
+            - Leverages a large number of Streaming Multiprocessors (SMs).
+            - Reduces reliance on a single block.
+            - Provides a structured approach for aggregating the results from each block.
+        Trade-offs:
+            - Multiple kernel launches.
+            - Increased intermediate memory traffic.
+            - Additional steps for calculating block offsets.
+        🆕 Code: scan → scan the block totals → add the offsets
+                __global__ void scan_blocks(const int* in, int* out, int* blockSums, int n) {
+                    int i = blockIdx.x * blockDim.x + threadIdx.x;
+                    int total;
+                    int v = blockInclusiveScan(i < n ? in[i] : 0, total);   // stage 1: local scan
+                    if (i < n) out[i] = v;
+                    if (threadIdx.x == 0 && blockSums) blockSums[blockIdx.x] = total;
+                }
+                __global__ void add_block_offsets(int* out, const int* scannedSums, int n) {
+                    int i = blockIdx.x * blockDim.x + threadIdx.x;
+                    if (blockIdx.x > 0 && i < n) out[i] += scannedSums[blockIdx.x - 1];   // stage 3
+                }
+                // host (inclusive scan of n <= 1024 * 1024 ints)
+                int B = 1024, G = (n + B - 1) / B;
+                scan_blocks<<<G, B>>>(d_in, d_out, d_blockSums, n);
+                scan_blocks<<<1, B>>>(d_blockSums, d_blockSums, nullptr, G);   // stage 2 (in place is safe here)
+                add_block_offsets<<<G, B>>>(d_out, d_blockSums, n);
+                // for n > 1024 * 1024, apply the same 3 steps recursively to the block sums
+      🆕 Strategy 7: Single-Pass Scan with Decoupled Look-Back (what CUB uses)
+            Problem: the 3-kernel scan moves the data 2–3 times (about 4N–6N bytes instead of the minimum 2N).
+            Idea:
+                1. Each block takes a tile number from an atomic counter, so tiles start in order.
+                2. It scans its tile and immediately publishes its tile total with the flag A ("aggregate available").
+                3. It looks back at the previous tiles: flag P ("inclusive prefix available") → add it and stop;
+                   flag A → add the aggregate and keep looking further back; flag X (not ready yet) → wait.
+                4. It publishes its own inclusive prefix with flag P and writes its output.
+            Result: one pass over the data (about 2N bytes), close to the speed of cudaMemcpy.
+            For production code use the library:
+                cub::DeviceScan::ExclusiveSum(d_temp, tempBytes, d_in, d_out, N);   // same two-call pattern as DeviceReduce
+                cub::DeviceScan::InclusiveSum(d_temp, tempBytes, d_in, d_out, N);
+                thrust::exclusive_scan(thrust::device, d_in, d_in + N, d_out);
+
+    6. Common Errors and Their Solutions
+            Error	                                    Cause	                                                    Solution
+            Sequential Dependency	        Each output depends on the previous output	                    Use parallel scan algorithms
+            Race Condition	                Threads access shared data without proper coordination	        Use separate buffers or correct synchronization
+            Missing Synchronization	        A thread reads before the previous stage completes	            Use appropriate barriers
+            Incorrect Warp Mask	            The mask does not represent participating lanes	                Use the correct active mask
+            Cross-Warp Dependency	        A warp needs results from other warps	                        Use shared memory and block synchronization
+            Non-Power-of-Two Input	        Algorithm assumes regular input size	                        Use padding or irregular-size handling
+            Incorrect Exclusive Scan	    Current element is included by mistake	                        Use the identity value and correct indexing
+            Out-of-Bounds Access	        Final block exceeds input size	                                Add bounds checking
+            Incorrect Block Offsets	        Global prefixes are calculated incorrectly	                    Scan block totals correctly
+            Floating-Point Differences	    Different operation ordering	                                Use appropriate numerical tolerances
+
+    7. Optimization Strategies
+            Optimization	                            What it improves	                                    Main trade-off
+            Warp Shuffle	                Reduces shared-memory communication within a warp	            Mask and lane constraints
+            Shared Memory	                Enables communication across warps	                            Synchronization overhead
+            Blelloch Scan	                Provides work-efficient tree-based scan	                        More complex indexing
+            Block-Level Scan	            Processes larger chunks	                                        Block synchronization  ✏️
+            Multi-Stage Scan	            Supports large arrays	                                        Additional kernel launches
+            Vectorized Loads	            May improve memory throughput	                                Alignment and tail handling
+            Decoupled Look-Back	            Reduces global scan stages	                                    Complex synchronization
+            Kernel Fusion	                Reduces intermediate memory traffic and launch overhead	        More complex kernels and possible register pressure
+
+    Strategy Selection
+            Workload	                                Recommended starting strategy
+            Small input	                                    Warp-level Scan
+            Medium input	                                Block-level Scan using Warp Shuffle and Shared Memory
+            Large input	                                    Multi-Block Scan
+            High-performance device-wide Scan	            Compare multi-stage and decoupled look-back implementations
+
+        These are starting points, not universal rules. Actual performance depends on input size, GPU architecture, data type, and implementation details.
+
+    ✏️ 8. Complete Prefix Scan Execution Pipeline
+             Input Array
+                   |
+                   v
+            Global Memory Load
+                   |
+                   v
+            Thread Local Values
+                   |
+                   v
+             Warp-Level Scan
+              (Shuffle)
+                   |
+                   v
+          Block-Level Aggregation
+             (Shared Memory)
+                   |
+                   v
+             Block Totals
+                   |
+                   v
+           Scan Block Totals
+                   |
+                   v
+          Calculate Block Offsets
+                   |
+                   v
+          Add Block Prefixes
+                   |
+                   v
+            Final Scan Output
+
+   ✏️ 9. Key Concepts to Remember
+        1. Prefix Sum: Calculates cumulative results from an input sequence.
+        2. Inclusive Scan: Includes the current input element.
+        3. Exclusive Scan: Excludes the current input element.
+        4. Hillis-Steele: A parallel scan algorithm with O(N log N) work and O(log N) span. Needs double buffering.  ✏️
+        5. Blelloch Scan: A work-efficient tree-based algorithm with O(N) work (up-sweep + down-sweep).  ✏️
+        6. Warp Shuffle: Exchanges register values between lanes within a warp.
+        7. Block-Level Scan: Combines results from multiple warps.
+        8. Multi-Block Scan: Extends scan to large arrays across multiple blocks.
+        9. Decoupled Look-Back: An advanced device-wide scan optimization.
+        10. Stream Compaction: Uses Scan to calculate output positions.     
+        11. 🆕 Bank-conflict padding: one extra slot every 32 elements in the shared-memory tree.
+
+
+4. Stencil
+            Definition:  A stencil operation calculates each output element using the current input element and its neighboring elements.
+            Example:   Calculate the average of three neighboring elements.     output[i] = (input[i-1] + input[i] + input[i+1]) / 3;
+            How to say it:   "Each thread processes an element using data from its neighbors."
+            Each output can usually be computed independently when the input is read-only and outputs do not depend on one another.
+    2. Types of Stencils
+        A. 1D Stencil
+            Uses neighboring elements along one dimension.
+            Applications:
+            - Signal Processing.
+            - Time-Series Filtering.
+            - Moving Average.
+            - One-Dimensional Smoothing.
+        B. 2D Stencil
+            Uses neighboring elements in a two-dimensional grid.
+            Applications:
+                - Image Processing.
+                - Blur Filters.
+                - Edge Detection.
+                - Spatial Filtering.
+            A common example is a 3×3 neighborhood
+        C. 3D Stencil
+                Uses neighboring elements in a three-dimensional grid.
+                Applications:
+                - Scientific Simulations.
+                - Heat Diffusion.
+                - Fluid Dynamics.
+                - Medical Volume Processing.
+                A common example is a 7-point stencil, which uses the center voxel and its six direct neighbors.
+    3. Stencil vs. Convolution
+         Stencil is a general computational pattern that uses neighboring elements.
+         Convolution is a specific mathematical operation that applies weighted values to a neighborhood.
+         Convolution can be implemented using the Stencil pattern, but not every Stencil is a Convolution.
+
+    4. What Problems Does Stencil Solve?
+       Problem 1: Neighbor-Based Computation
+            Each output requires information from nearby input elements.
+            Examples include calculating image pixels using surrounding pixels or computing local averages.
+            Solution: Parallel Stencil Computation
+            Assign different output elements to different GPU threads. Each thread reads the neighborhood required for its output.
+       Problem 2: Repeated Memory Access
+            Adjacent outputs often use overlapping neighborhoods.
+            The same input elements may be loaded repeatedly.
+            Solution: Data Reuse
+            - Shared Memory Tiling.
+            - Register Reuse.
+            - Cache Reuse.
+            - Sliding Window Techniques.
+       Problem 3: Memory Bandwidth Bottleneck
+            Stencil operations often perform relatively little arithmetic compared with the amount of data they access.
+            Solutions:
+            - Coalesced Memory Access.
+            - Shared Memory.
+            - Cache Reuse.
+            - Reducing Redundant Global Memory Loads.
+       Problem 4: Boundary Handling
+            Neighborhood accesses can cross array boundaries.
+            ✏️ For example, input[i-1] is invalid when i = 0, and input[i+1] is invalid when i = N-1.
+            Solutions:
+            - Zero Padding.
+            - Clamp.
+            - Reflect.
+            - Valid Output.
+            The correct policy depends on the application.
+       Problem 5: Synchronization and Data Dependencies
+            When threads cooperate using shared memory, they must ensure that the data has been loaded before it is consumed.
+            Solution:
+            Use appropriate synchronization, such as __syncthreads() within a block.
+   5. Stencil Implementation Strategies
+            Strategy 1: Naive Global Memory Stencil
+                    Each thread calculates one output and loads its neighborhood directly from global memory.
+                Advantages:
+                    - Simple implementation.
+                    - Exposes parallelism.
+                    - Useful as a baseline.
+                 Limitations:
+                    - Repeated global memory accesses.
+                    - No explicit data reuse.
+                    - Potential memory bandwidth bottleneck.
+                 When to use it:
+                    - Baseline implementation.
+                    - Small neighborhoods.
+                    - Workloads where hardware caching already provides good reuse.
+                🆕 Code (1D, radius R, boundary policy = zero padding)
+                    template <int R>
+                    __global__ void stencil1d_naive(const float* __restrict__ in, float* __restrict__ out, int n) {
+                        int i = blockIdx.x * blockDim.x + threadIdx.x;
+                        if (i >= n) return;
+                        float sum = 0.0f;
+                        for (int k = -R; k <= R; k++) {
+                            int j = i + k;
+                            if (j >= 0 && j < n) sum += in[j];     // outside the array counts as 0
+                        }
+                        out[i] = sum / (2 * R + 1);
+                    }
+                    // stencil1d_naive<3><<<(n + 255) / 256, 256>>>(d_in, d_out, n);   each input is read 2R+1 = 7 times
+         Strategy 2: Shared Memory Tiling
+                    Load a tile and its halo into shared memory.
+                    For a one-dimensional stencil with radius 1, a block processing B output elements needs: B+2
+                    input elements.
+                    The additional two elements are halo elements.
+                Advantages:
+                    - Reduces repeated global memory loads.
+                    - Enables data reuse.
+                    - Can reduce memory bandwidth pressure.
+                Limitations:
+                    - Shared memory capacity is limited.
+                    - Tile loading introduces overhead.
+                    - Synchronization introduces overhead.
+                    - Large tiles may reduce occupancy.
+                When to use it:
+                    When the stencil has sufficient neighborhood overlap and shared-memory reuse provides a measurable performance improvement.
+                🆕 Code (1D, radius R, BLOCK outputs per block + 2R halo; launch with blockDim.x == BLOCK)
+                    template <int R, int BLOCK>
+                    __global__ void stencil1d_shared(const float* __restrict__ in, float* __restrict__ out, int n) {
+                        __shared__ float tile[BLOCK + 2 * R];
+                        int g = blockIdx.x * BLOCK + threadIdx.x;      // global index
+                        int l = threadIdx.x + R;                       // local index, shifted by the left halo
+                        tile[l] = (g < n) ? in[g] : 0.0f;
+                        if (threadIdx.x < R) {                         // the first R threads also load the two halos
+                            int left  = g - R;
+                            int right = g + BLOCK;
+                            tile[l - R]     = (left  >= 0) ? in[left]  : 0.0f;
+                            tile[l + BLOCK] = (right <  n) ? in[right] : 0.0f;
+                        }
+                        __syncthreads();                               // the whole tile must be loaded before anyone uses it
+                        if (g < n) {
+                            float sum = 0.0f;
+                            for (int k = -R; k <= R; k++) sum += tile[l + k];
+                            out[g] = sum / (2 * R + 1);
+                        }
+                    }
+                    // stencil1d_shared<3, 256><<<(n + 255) / 256, 256>>>(d_in, d_out, n);
+                    Reuse: each input element is loaded from global memory about once instead of 2R+1 times.
+        Strategy 3: Register-Based Stencil
+                    Threads can keep frequently reused values in registers.
+                    A thread processing multiple neighboring outputs may reuse values stored in registers.
+                Advantages:
+                    - Reduces repeated loads.
+                    - Uses fast thread-local storage.
+                    - Can reduce shared-memory requirements.
+                Limitations:
+                    - Limited register capacity.
+                    - High register usage can reduce occupancy.
+                    - Requires careful data mapping.
+       Strategy 4: Coalesced Memory Access
+                    Adjacent threads should access adjacent memory locations whenever possible.
+                    This improves memory transaction efficiency.
+                Advantages:
+                    - Better effective memory bandwidth.
+                    - More efficient global memory access.
+                    - Important for both 1D and 2D Stencils.
+        Strategy 5: 2D Shared Memory Tiling
+                    For a 2D stencil with radius R, an output tile of size (T_x T_y) requires an input tile of: (T_x+2R)(T_y+2R)
+            The additional elements form the halo region.
+                Advantages:
+                    - Reuses overlapping neighborhoods.
+                    - Reduces repeated global memory loads.
+                    - Improves data locality.
+                Challenges:
+                    - Halo loading.
+                    - Shared memory capacity.
+                    - Synchronization.
+                    - Boundary handling.
+                    - Tile-size selection.
+                🆕 Code (2D convolution, 3×3 weights in constant memory, boundary policy = clamp)
+                    constexpr int RAD = 1;                                        // radius → 3×3 filter
+                    constexpr int T2D = 16;                                       // output tile = 16×16 = block size
+                    __constant__ float c_w[(2 * RAD + 1) * (2 * RAD + 1)];
+
+                    __global__ void conv2d_tiled(const float* __restrict__ in, float* __restrict__ out, int W, int H) {
+                        __shared__ float tile[T2D + 2 * RAD][T2D + 2 * RAD];
+                        // load the (T2D + 2·RAD)² input tile with a strided loop (more elements than threads)
+                        for (int y = threadIdx.y; y < T2D + 2 * RAD; y += T2D)
+                            for (int x = threadIdx.x; x < T2D + 2 * RAD; x += T2D) {
+                                int gx = min(max((int)(blockIdx.x * T2D) + x - RAD, 0), W - 1);   // clamp to the edge
+                                int gy = min(max((int)(blockIdx.y * T2D) + y - RAD, 0), H - 1);
+                                tile[y][x] = in[gy * W + gx];
+                            }
+                        __syncthreads();
+                        int ox = blockIdx.x * T2D + threadIdx.x;
+                        int oy = blockIdx.y * T2D + threadIdx.y;
+                        if (ox < W && oy < H) {
+                            float sum = 0.0f;
+                            for (int dy = 0; dy <= 2 * RAD; dy++)
+                                for (int dx = 0; dx <= 2 * RAD; dx++)
+                                    sum += c_w[dy * (2 * RAD + 1) + dx] * tile[threadIdx.y + dy][threadIdx.x + dx];
+                            out[oy * W + ox] = sum;
+                        }
+                    }
+                    // host
+                    float h_w[9] = {1/16.f, 2/16.f, 1/16.f,  2/16.f, 4/16.f, 2/16.f,  1/16.f, 2/16.f, 1/16.f};   // Gaussian blur
+                    cudaMemcpyToSymbol(c_w, h_w, sizeof(h_w));
+                    dim3 block(T2D, T2D), grid((W + T2D - 1) / T2D, (H + T2D - 1) / T2D);
+                    conv2d_tiled<<<grid, block>>>(d_in, d_out, W, H);
+                    Why constant memory? All threads of a warp read the SAME weight at the same moment → one broadcast from the constant cache.
+
+        Strategy 6: Separable Stencil
+                Some two-dimensional filters can be separated into two one-dimensional operations.
+                For example, a separable Gaussian filter can be implemented as:
+                    1. Horizontal filtering.
+                    2. Vertical filtering.
+                    For a 3×3 separable filter, this can reduce the number of multiplications per output compared with direct 3×3 filtering.
+                Advantages:
+                    - Reduces arithmetic operations.
+                    - Useful for Gaussian Blur and other separable filters.
+                Trade-offs:
+                    - Additional intermediate buffer.
+                    - Additional kernel launch in a two-pass implementation.
+                    - Not every filter is separable.
+                ✏️ Numbers: a direct K×K filter needs K² multiplications per output; a separable one needs 2K.
+                   3×3: 9 → 6     5×5: 25 → 10     7×7: 49 → 14.  The gain grows with the filter size.
+        🆕 Strategy 7: Iterative Stencils (Jacobi, heat equation)
+                Simulations apply the same stencil for thousands of time steps: u(t+1) = stencil(u(t)).
+                Never update in place: use two buffers and swap the pointers after every step.
+                    for (int t = 0; t < steps; t++) {
+                        heat_step<<<grid, block>>>(d_u, d_unew, W, H);
+                        std::swap(d_u, d_unew);               // swap pointers only, no copy
+                    }
+                Kernels in one stream run in order, so step t+1 sees the complete result of step t.
+                Many short steps → launch overhead → capture the loop in a CUDA Graph.
+        🆕 Strategy 8: 2.5D Blocking and Temporal Blocking (advanced, mostly 3D stencils)
+                2.5D blocking: a 2D block of threads tiles the x-y plane and marches along z. Each thread keeps the z-1, z and z+1
+                values in registers (a sliding window), so only one new plane is loaded per step.
+                Temporal blocking: compute several time steps on a tile in shared memory before writing back. The halo must be
+                wider (it shrinks by R every step), so some halo work is repeated, but global memory traffic drops a lot.
+
+   6. Common Errors and Their Solutions
+            Error	                               Cause	                                            Solution
+        Out-of-Bounds Access	        Neighborhood crosses array boundaries	                Define a boundary policy
+        Incorrect Halo Loading	        Missing neighboring elements	                        Load the complete halo
+        Missing Synchronization	        Threads read before loading completes	                Use appropriate barriers
+        Shared Memory Indexing Error	Incorrect local/global indexing	                        Validate tile indexing
+        Race Condition	                Multiple threads write overlapping output positions	    Assign unique output ownership
+        Poor Coalescing	                Adjacent threads access distant addresses	            Use suitable thread mapping
+        Excessive Shared Memory	        Tile consumes too many resources	                    Tune tile dimensions
+        High Register Pressure	        Too many values per thread	                            Reduce per-thread workload
+        Incorrect Boundary Policy	    Different padding behavior changes output	            Define and test the policy
+        In-Place Update Hazard	        Threads overwrite values still needed by others	        Use separate input and output buffers
+
+    7. Optimization Strategies
+        Workload	                                Recommended Starting Strategy
+        Simple 1D Stencil	                            Naive Global Memory
+        Small Neighborhood	                            Global Memory + Cache
+        High Data Reuse	                                Shared Memory Tiling
+        Multiple Outputs per Thread	                    Register Reuse
+        2D Image Processing	                            2D Shared Memory Tiling  ✏️
+        Separable Filter	                            Two 1D Stencil Passes
+        Large Neighborhood	                            Tiling and Data Reuse
+        Irregular Neighborhood	                        Specialized or Gather-Based Access
+
+        The best strategy must be selected through benchmarking and profiling.
+
+    ✏️ 8. Complete Stencil Execution Pipeline
+           Input Data
+                 |
+                 v
+        Map Threads to Outputs
+                 |
+                 v
+       Load Neighborhood Elements
+                 |
+                 v
+        Global Memory / Cache
+                 |
+                 v
+       Shared Memory Tiling
+          (When Useful)
+                 |
+                 v
+       Synchronize Threads
+                 |
+                 v
+       Compute Stencil Output
+                 |
+                 v
+       Store Output to Global
+                 |
+                 v
+           Final Result
+
+    ✏️ 9. Key Concepts to Remember
+        1. Stencil: Computes each output using neighboring input elements.
+        2. Neighborhood: The surrounding elements required for an output.
+        3. Stencil Radius: Determines how far neighboring elements extend.
+        4. Halo: Extra boundary elements loaded around a tile.
+        5. Shared Memory Tiling: Enables reuse of neighboring data.
+        6. Register Reuse: Stores frequently used values in thread-local registers.
+        7. Coalescing: Improves global memory transaction efficiency.
+        8. Boundary Handling: Defines behavior outside valid input dimensions.
+        9. Separable Stencil: Replaces a multidimensional operation with sequential lower-dimensional passes when mathematically possible.
+        10. Profiling: Determines whether memory access, synchronization, or computation limits performance.
+        11. 🆕 Complexity: Work O(N·(2R+1)) per step, Span O(1) per step.
+        12. 🆕 Constant memory: the best place for filter weights read by all threads.
+
+
+5. Histogram
+    Definition: A histogram counts how many times each value or category appears in a dataset.
+    Example:  Count how many times each color value appears in an image.    Input:  [1, 2, 1, 3, 2, 1]
+            Histogram:
+            1 → 3 times
+            2 → 2 times
+            3 → 1 time
+        How to say it:   "A histogram counts the number of elements in each category or group."
+    2. Applications
+        Histogram computation is commonly used in:
+            - Image processing and grayscale intensity analysis.
+            - Histogram equalization and contrast enhancement.
+            - Computer vision and color distribution analysis.
+            - Statistical data analysis.
+            - Frequency counting and bucketing.
+            - GPU parallel algorithms.
+    3. Main Challenges
+        Atomic Updates: Multiple threads may update the same histogram bin simultaneously. Without synchronization, race conditions and lost updates can occur.
+        Atomic Contention: Even when atomic operations guarantee correctness, many threads competing for the same memory address can reduce performance.
+        Memory Access: Histogram updates involve data-dependent writes, which are less predictable than regular coalesced memory accesses.
+        Resource Usage: Local histograms consume shared memory or registers, potentially reducing occupancy.
+        Data Distribution: Performance depends heavily on how input values are distributed across bins.
+    4. Global Atomic Strategy
+        Each thread processes an input element and atomically increments its corresponding global histogram bin.
+            atomicAdd(&histogram[value], 1);
+        Advantages:
+            - Simple implementation.
+            - Easy to understand and debug.
+            - Can work well when contention is low.
+       Disadvantages:
+            - High contention for skewed distributions.
+            - Many global atomic operations.
+            - Performance may degrade when many threads target the same bin.
+            The output histogram must be initialized before the kernel executes.
+        🆕 Code
+            __global__ void hist_global(const unsigned char* __restrict__ in, unsigned int* hist, int n) {
+                for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x)
+                    atomicAdd(&hist[in[i]], 1u);
+            }
+            // host: cudaMemset(d_hist, 0, 256 * sizeof(unsigned int));   hist_global<<<numSMs * 4, 256>>>(d_in, d_hist, n);
+    5. Shared Memory Histogram
+        Each CUDA block maintains a local histogram in shared memory.
+            The process is:
+                1. Initialize the shared histogram.
+                2. Synchronize the threads.
+                3. Process input elements using shared-memory atomic operations.
+                4. Synchronize again.
+                5. Merge the local histogram into global memory.
+            This reduces the number of global atomic updates from approximately one per input element to approximately one per bin per block.
+            However, shared-memory atomic contention can still occur.
+        🆕 Code (256 bins)
+            constexpr int BINS = 256;
+            __global__ void hist_shared(const unsigned char* __restrict__ in, unsigned int* hist, int n) {
+                __shared__ unsigned int local[BINS];
+                for (int b = threadIdx.x; b < BINS; b += blockDim.x) local[b] = 0;       // 1. initialize
+                __syncthreads();                                                        // 2.
+                for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x)
+                    atomicAdd(&local[in[i]], 1u);                                        // 3. fast shared-memory atomics
+                __syncthreads();                                                        // 4.
+                for (int b = threadIdx.x; b < BINS; b += blockDim.x)
+                    if (local[b]) atomicAdd(&hist[b], local[b]);                         // 5. merge, skipping empty bins
+            }
+   6. Histogram Privatization
+        Histogram privatization creates multiple local histograms instead of making all threads update a single shared counter array.
+            Examples include:
+            - One histogram per block.
+            - One histogram per warp.
+            - Multiple private histograms within a block.
+            The partial histograms are merged after local counting.
+            This reduces contention but increases resource consumption and merge overhead.
+        🆕 Per-warp sub-histograms
+            __shared__ unsigned int local[WARPS_PER_BLOCK][BINS];
+            atomicAdd(&local[threadIdx.x / 32][value], 1u);       // only the 32 lanes of one warp compete
+            Before the global merge, each bin adds up its WARPS_PER_BLOCK copies.
+        🆕 Warp aggregation with __match_any_sync (compute capability 7.0+)
+            Lanes of a warp that have the same bin combine first, so there is one atomic per distinct bin per warp:
+                unsigned peers  = __match_any_sync(__activemask(), bin);   // bitmask of lanes with the same bin as me
+                int      leader = __ffs(peers) - 1;                         // lowest lane in my group
+                if ((threadIdx.x & 31) == leader) atomicAdd(&local[bin], __popc(peers));
+            Very effective for skewed data (for example an image that is mostly black → 32 atomics become 1).
+   7. Multi-Stage Histogram
+            For large datasets, histogram computation can be split into multiple stages.
+            Stage 1: Partial Histograms
+                Each block processes a portion of the input and generates a partial histogram.
+            Stage 2: Final Reduction
+                A second kernel combines the partial histograms into the final result.
+                This approach reduces inter-block contention during the first stage and avoids requiring a global synchronization barrier inside a conventional CUDA kernel.
+   🆕 7b. Many Bins (the local histogram does not fit in shared memory)
+            - Process the bin range in chunks: each pass (or group of blocks) counts only bins [k·C, (k+1)·C).
+            - Privatize in global memory (one copy per group of blocks) and reduce the copies at the end.
+            - Or sort the keys first and count the length of each run (sort + reduce_by_key): no atomics at all.
+            - Library: cub::DeviceHistogram::HistogramEven(d_temp, tempBytes, d_samples, d_hist, numLevels, lower, upper, n);
+   8. Performance Considerations
+        Important factors include:
+            - Input size.
+            - Number of bins.
+            - Distribution skew.
+            - Atomic contention.
+            - Shared memory consumption.
+            - Register usage.
+            - Occupancy.
+            - Kernel launch overhead.
+            - Global memory traffic.
+            A useful benchmark should include uniform, random, and highly skewed input distributions.
+    9. Common Errors
+        Error	                                    Consequence	                                Solution
+        Missing atomic operations	            Race conditions	                            Use appropriate atomic updates
+        Uninitialized output	                Incorrect counts	                        Initialize histogram to zero
+        Invalid bin index	                    Out-of-bounds access	                    Validate the input range
+        Excessive contention	                Poor performance	                        Use privatization
+        Missing synchronization	                Incorrect merging	                        Use correct block-level barriers
+        Excessive shared memory	                Lower occupancy	                            Tune local histogram count
+        Incorrect merge stage	                Incorrect final counts	                    Validate partial results
+
+
+
+
+
+6. Gather and Scatter
+    Definition:  Gather reads data from different input positions and collects it into an output array. 
+                 Scatter writes data from input elements into different output positions.
+            Example:
+                    // Gather
+                    output[i] = input[index[i]];
+                    // Scatter
+                    output[index[i]] = input[i];
+            How to say it:   "Gather collects data from selected positions, while scatter writes data to selected positions."
+        2. Applications
+                Common applications include:
+                - Embedding lookups in neural networks.
+                - Tensor indexing and selection.
+                - Graph neighbor access.
+                - Sparse matrix and sparse tensor operations.
+                - Feature rearrangement.
+                - Computer vision and image processing.
+                - Gradient accumulation and data redistribution.
+        3. Main Challenges
+                A. Irregular Memory Access
+                Gather operations may access widely separated memory addresses.
+
+                This can cause:
+                - Poor memory coalescing.
+                - Increased memory transactions.
+                - Lower cache efficiency.
+                - Reduced effective memory bandwidth.
+                - Higher memory access latency.
+           Solutions:
+                - Improve index locality when possible.
+                - Reorder work while preserving output semantics.
+                - Batch nearby memory accesses.
+                - Use cache-friendly layouts.
+                - Use shared memory when significant data reuse exists.
+                B. Race Conditions in Scatter
+                    Multiple threads may write to the same destination address.
+                    This can cause write conflicts and nondeterministic results.
+                        Solutions:
+                        - Use atomic operations for supported aggregation operations.
+                        - Ensure destination indices are unique when using ordinary stores.
+                        - Use privatization.
+                        - Group duplicate indices.
+                        - Define explicit conflict-resolution semantics.
+              C. Duplicate Indices
+                        Multiple source elements may target the same output location.
+                        The correct solution depends on the desired operation:
+                        - Sum: Atomic Add or Reduction.
+                        - Maximum: Atomic Max.
+                        - Minimum: Atomic Min.
+                        - Single-value assignment: Define a deterministic selection rule.
+                        - Preserve all values: Use a suitable multi-value data structure.
+              D. Memory Coalescing
+                        Irregular reads and writes can reduce memory efficiency.
+                        Possible improvements include:
+                        - Reordering indices.
+                        - Sorting by destination.
+                        - Grouping similar accesses.
+                        - Using temporary buffers and inverse permutations when necessary.
+             E. In-Place Operations
+                        Reading and writing the same array can create data dependencies and read-after-write hazards.
+                        Use temporary storage or separate execution stages when necessary.
+    4. Gather Implementation
+            Each thread reads an index, loads the corresponding input element, and writes it to a unique output position.
+            This implementation assumes all indices are valid.
+        🆕 Code
+            __global__ void gather(const float* __restrict__ in, const int* __restrict__ idx,
+                                   float* __restrict__ out, int n) {
+                int i = blockIdx.x * blockDim.x + threadIdx.x;
+                if (i < n) out[i] = in[idx[i]];         // the write is coalesced, the read may be scattered
+            }
+            const __restrict__ on in lets the compiler use the read-only data cache for the scattered reads.
+    5. Scatter Implementation
+            For unique destination indices:
+        🆕 Code (unique destinations = a permutation)
+            __global__ void scatter(const float* __restrict__ in, const int* __restrict__ idx,
+                                    float* __restrict__ out, int n) {
+                int i = blockIdx.x * blockDim.x + threadIdx.x;
+                if (i < n) out[idx[i]] = in[i];         // the read is coalesced, the write may be scattered
+            }
+        🆕 Code (duplicate destinations with SUM semantics = "scatter-add", e.g. embedding gradients)
+            __global__ void scatter_add(const float* __restrict__ in, const int* __restrict__ idx,
+                                        float* out, int n, int outSize) {
+                int i = blockIdx.x * blockDim.x + threadIdx.x;
+                if (i < n) {
+                    int d = idx[i];
+                    if (d >= 0 && d < outSize) atomicAdd(&out[d], in[i]);   // validate the index, then add atomically
+                }
+            }
+    6. Optimization Strategies
+            Strategy	                        Purpose
+            Memory Coalescing	        Improve memory transaction efficiency
+            Index Reordering	        Improve locality
+            Shared Memory Tiling	    Reuse frequently accessed data
+            Atomic Operations	        Prevent conflicting updates
+            Warp Aggregation	        Combine updates within a warp
+            Privatization	            Reduce contention
+            Sort + Group + Reduce	    Aggregate duplicate destinations
+            Temporary Buffers	        Avoid unsafe in-place dependencies
+
+    7. Performance Considerations
+        Important metrics include:
+        - Memory throughput.
+        - Memory transaction efficiency.
+        - Cache hit rates.
+        - Atomic operation throughput.
+        - Atomic contention.
+        - Register usage.
+        - Shared memory usage.
+        - Kernel launch overhead.
+        Benchmark using sequential, random, sorted, unique, and highly duplicated indices.
+    8. Key Takeaways
+        - Gather is primarily an indexed read operation.
+        - Scatter is primarily an indexed write operation.
+        - Gather often suffers from irregular memory reads.
+        - Scatter may suffer from write conflicts and atomic contention.
+        - Atomics provide correctness for supported update operations, but do not guarantee high performance.
+        - Sorting and grouping can reduce contention when many updates target the same locations.
+        - The best implementation depends on index distribution, data locality, input size, and GPU architecture.
+
+
+
+7. Compaction (Filtering)
+    Definition:  Compaction removes elements that do not satisfy a condition and stores the remaining elements in a compact output array.
+        Example:
+                Keep only numbers greater than 10.
+                Input:  [5, 12, 3, 20, 15]
+                Output: [12, 20, 15]
+        How to say it:  "Compaction selects valid elements and stores them together in a new array."
+    The operation consists of two logical steps:
+        1. Filtering: Determine which elements satisfy a predicate.
+        2. Compaction: Move accepted elements into consecutive output positions.
+    2. Applications
+        Compaction is commonly used in:
+        - Stream filtering.
+        - Computer vision object selection.
+        - Valid detection filtering.
+        - Active particle selection.
+        - Graph frontier construction.
+        - Sparse data processing.
+        - Token routing in Mixture of Experts.
+        - Removing invalid records.
+        - GPU simulation and collision processing.
+   3. The Main Challenge: Output Position Calculation
+        In parallel execution, threads must determine where accepted elements should be written.
+        A sequential algorithm can simply append elements one by one.
+        However, parallel threads cannot safely assume that they will execute in input order.
+        The central problem is:
+            How can every accepted element obtain a unique output position?
+            Prefix Sum provides a deterministic solution.
+    4. Prefix Sum-Based Compaction
+        🆕 Example: Input [5, 12, 3, 20, 15], condition value > 10
+            Flags            [0, 1, 0, 1, 1]
+            Exclusive scan   [0, 0, 1, 1, 2]       ← the output position of each accepted element
+            Count            = last scan value + last flag = 2 + 1 = 3
+            Scatter          out[0] = 12, out[1] = 20, out[2] = 15
+        🆕 Code (flags → CUB scan → scatter)
+            __global__ void make_flags(const int* in, int* flags, int n) {
+                int i = blockIdx.x * blockDim.x + threadIdx.x;
+                if (i < n) flags[i] = (in[i] > 10);
+            }
+            __global__ void scatter_selected(const int* in, const int* flags, const int* pos, int* out, int n) {
+                int i = blockIdx.x * blockDim.x + threadIdx.x;
+                if (i < n && flags[i]) out[pos[i]] = in[i];
+            }
+            // host
+            make_flags<<<G, B>>>(d_in, d_flags, n);
+            cub::DeviceScan::ExclusiveSum(d_temp, tempBytes, d_flags, d_pos, n);   // after the size query + cudaMalloc
+            scatter_selected<<<G, B>>>(d_in, d_flags, d_pos, d_out, n);
+            // count = pos[n-1] + flags[n-1]  → copy these two ints to the host
+    5. Implementation Strategies
+        A. Atomic Compaction
+            Each accepted thread reserves an output position using an atomic counter.
+            Advantages:
+                - Simple implementation.
+                - No full-array prefix sum.
+                - Can work well when relatively few elements are accepted.
+           Disadvantages:
+                - Atomic contention.
+                - Unstable output ordering.
+                - Performance degradation when many threads compete for the counter.
+                - Requires sufficient output capacity.
+            🆕 Code
+                __global__ void compact_atomic(const int* in, int* out, int* count, int n) {
+                    int i = blockIdx.x * blockDim.x + threadIdx.x;
+                    if (i < n && in[i] > 10) out[atomicAggInc(count)] = in[i];   // warp-aggregated atomic (Atomics section)
+                }
+       B. Prefix Sum + Scatter
+          This approach has three stages:
+            1. Generate selection flags.
+            2. Compute an exclusive prefix sum.
+            3. Scatter accepted elements into their assigned positions.
+         Advantages:
+            - Stable output ordering.
+            - Unique destination positions.
+            - No global atomic counter required for every accepted element.
+            - Suitable for large datasets.
+         Disadvantages:
+            - Temporary storage requirements.
+            - Additional memory traffic.
+            - Prefix sum overhead.
+            - Multiple execution stages.
+       C. Hierarchical or Block-Level Compaction
+            Each CUDA block processes a portion of the input.
+            The algorithm:
+                1. Evaluate predicates within each block.
+                2. Generate local selection flags.
+                3. Perform a local prefix sum.
+                4. Calculate the number of accepted elements per block.
+                5. Compute global block offsets.
+                6. Write compacted elements using local positions and block offsets.
+            This reduces the amount of data that needs to participate in the global prefix sum.
+       D. Warp-Level Compaction
+            Warp-level primitives can accelerate local compaction.
+            Important CUDA primitives include:
+            - __ballot_sync()
+            - __popc()
+            - Warp shuffle operations.
+            A warp can generate a predicate bitmask and use population count operations to calculate each accepted lane's local position.
+                Warp-level compaction is often combined with block-level and grid-level offset calculations.
+            🆕 Code (each warp compacts its 32 elements, then reserves space with ONE atomic)
+                __global__ void compact_warp(const int* in, int* out, int* count, int n) {
+                    int i    = blockIdx.x * blockDim.x + threadIdx.x;
+                    int lane = threadIdx.x & 31;
+                    bool keep = (i < n) && (in[i] > 10);                     // no early return: all 32 lanes must reach the ballot
+                    unsigned mask = __ballot_sync(FULL_MASK, keep);          // bit k = 1 if lane k keeps its element
+                    int warpCount = __popc(mask);                            // how many elements this warp keeps
+                    int rank      = __popc(mask & ((1u << lane) - 1));       // how many lanes BEFORE me keep theirs
+                    int base = 0;
+                    if (lane == 0 && warpCount > 0) base = atomicAdd(count, warpCount);
+                    base = __shfl_sync(FULL_MASK, base, 0);
+                    if (keep) out[base + rank] = in[i];
+                }
+                Order is stable inside a warp but not between warps. For a fully stable order, use block offsets from a scan.
+      E. CUB DeviceSelect
+            NVIDIA CUB provides cub::DeviceSelect::If for predicate-based selection.
+            It is useful for:
+            - Production implementations.
+            - Performance baselines.
+            - Avoiding unnecessary custom scan and compaction code.
+            - Comparing custom kernels against an optimized implementation.
+            🆕 Code
+                struct GreaterThan10 { __host__ __device__ bool operator()(int x) const { return x > 10; } };
+                cub::DeviceSelect::If(d_temp, tempBytes, d_in, d_out, d_numSelected, n, GreaterThan10());
+                // same two-call pattern: the first call with d_temp = nullptr returns tempBytes
+    6. Main Challenges and Bottlenecks
+        Challenge	                                        Description	                                    Possible Solution
+        Prefix Sum Overhead                                 Position calculation adds work	            Atomic or hierarchical methods  ✏️
+        Atomic Contention	                                Many threads update one counter	                Warp/block aggregation
+        Variable Output Size	                            Output size is unknown beforehand	            Capacity-based buffers or count-first allocation
+        Memory Bandwidth	                                Intermediate data increases traffic	            Reduce temporary buffers and fuse operations
+        Selectivity Ratio	                                Accepted element ratio affects performance	    Benchmark different distributions
+        Synchronization	                                    Multiple stages depend on previous results	    Ordered kernel launches and correct synchronization
+        Kernel Launch Overhead	                            Multiple small kernels can be expensive	        Fusion or simpler approaches for small inputs
+
+        7. Limitations
+            Compaction has several limitations:
+                - The output size may not be known before execution.
+                - Temporary storage can increase memory consumption.
+                - Prefix Sum introduces additional processing.
+                - Stable ordering requires more coordination than simple atomic reservation.
+                - Very small inputs may not benefit from GPU execution.
+                - An expensive predicate can dominate the total execution time.
+                - If the next stage can operate directly on a mask, creating a compacted array may be unnecessary.
+        8. When to Use Compaction
+            Use Compaction when:
+                - Invalid elements must be removed.
+                - Accepted elements must be stored contiguously.
+                - Subsequent kernels should process only active elements.
+                - You need to construct graph frontiers.
+                - You need to filter object detections.
+                - You need to route selected tokens or requests.
+                - You want to reduce downstream processing workload.
+        Consider alternatives when:
+            - A mask is sufficient.
+            - The dataset is very small.
+            - Filtering overhead exceeds the cost of processing all elements.
+            - The output must retain a fixed-size layout.
+            - The compacted data will immediately need to be expanded again.
+        9. Performance Optimization
+            Important performance metrics:
+            - Kernel execution time.
+            - Input and output throughput.
+            - Memory bandwidth.
+            - Atomic contention.
+            - Register usage.
+            - Shared memory usage.
+            - Occupancy.
+            - Temporary memory requirements.
+            - Kernel launch overhead.
+        Benchmark using different selection ratios:
+        - 0%
+        - 1%
+        - 10%
+        - 50%
+        - 90%
+        - 100%
+        Compare Atomic Compaction, Prefix Sum-Based Compaction, Hierarchical Compaction, and CUB DeviceSelect.
+    10. Key Takeaways
+        - Compaction filters data and stores accepted elements contiguously.
+        - Prefix Sum calculates deterministic output positions.
+        - Scatter writes accepted elements into their assigned locations.
+        - Atomic Compaction is simple but does not guarantee stable ordering.
+        - Hierarchical Compaction improves scalability by combining local and global prefix sums.
+        - Warp-level primitives can reduce local coordination overhead.
+        - Output allocation and intermediate memory traffic are important practical challenges.
+        - The best strategy depends on input size, selection ratio, ordering requirements, and GPU architecture.
+
+
+
+
+
+
+
+
+
+8. Sorting  ✏️ (completed)
+    Definition:  Sorting arranges elements in a specific order, such as ascending or descending order. Parallel algorithms divide the work between many threads.
+            Example:
+            Input:  [8, 3, 5, 1, 9]
+            Output: [1, 3, 5, 8, 9]
+    How to say it:  "Parallel sorting uses multiple threads to arrange data efficiently."
+    🆕 Complexity goal: the best comparison sort needs O(N log N) work. In parallel we want about that much work
+       (or O(N·k) for radix sort) with a polylogarithmic span.
+    2. Applications
+        - Databases: ORDER BY, GROUP BY, joins, removing duplicates (sort + unique).
+        - Spatial data: sort particles by grid cell, sort Morton codes to build BVH trees (ray tracing, collision detection).
+        - Top-k selection, median, percentiles.
+        - Sort by destination before a scatter, to group duplicates and reduce atomic contention.
+        - Mixture of Experts: sort tokens by expert id so each expert processes a contiguous block.
+        - Sparse matrices: sort COO entries by (row, col) to build CSR.
+    3. What Problems Does Parallel Sorting Solve?
+        Problem 1: Sequential algorithms are data-dependent
+            Quicksort: the partition sizes and the recursion depth depend on the data → load imbalance and divergence on a GPU.
+            Solution: data-independent sorting networks (odd-even, bitonic), whose steps do not depend on the values,
+                      or radix sort, which does not compare at all.
+        Problem 2: Every pass moves all the data
+            Sorting performs very little arithmetic; it is memory-bound.
+            Solution: sort tiles in shared memory and registers first (block-level sort), then merge;
+                      in radix sort process 4–8 bits per pass to reduce the number of passes.
+        Problem 3: Where does each element go?
+            A thread cannot "append" to the output; every element must compute its final position by itself.
+            Solution: histogram + exclusive scan (radix sort), or rank by binary search (merge).
+        Problem 4: Load balance in merging
+            Merging two lists with one thread per element of A gives unequal work.
+            Solution: Merge Path: split the merge into pieces of exactly equal size with a binary search on diagonals.
+        Problem 5: Stability and key-value pairs
+            Many uses need a stable order (equal keys keep their input order) and need a payload (value, index) to move with the key.
+            Solution: radix sort is naturally stable; for large payloads, sort (key, index) pairs and gather the payload afterwards.
+        Problem 6: Signed integers and floats in radix sort
+            Radix sort works on unsigned bit patterns.
+            Solution: signed int → flip the sign bit.  float → if negative flip ALL bits, else flip only the sign bit.
+                      After this transform, unsigned order = numeric order. CUB does this automatically.
+    4. Sorting Implementation Strategies
+        Strategy 1: Odd-Even Transposition Sort
+            In phase p, every thread compares and swaps one pair: (2i, 2i+1) in even phases, (2i+1, 2i+2) in odd phases.
+            N phases sort N elements.
+            Complexity: Work O(N²), Span O(N). Educational only (and for tiny arrays); it shows the compare-exchange idea.
+            Code (one block, n <= 2 * blockDim.x)
+                __global__ void odd_even_sort_block(int* a, int n) {
+                    extern __shared__ int s[];
+                    for (int i = threadIdx.x; i < n; i += blockDim.x) s[i] = a[i];
+                    __syncthreads();
+                    for (int phase = 0; phase < n; phase++) {
+                        int i = 2 * threadIdx.x + (phase & 1);
+                        if (i + 1 < n && s[i] > s[i + 1]) { int t = s[i]; s[i] = s[i + 1]; s[i + 1] = t; }
+                        __syncthreads();
+                    }
+                    for (int i = threadIdx.x; i < n; i += blockDim.x) a[i] = s[i];
+                }
+        Strategy 2: Bitonic Sort
+            A bitonic sequence first increases and then decreases. A bitonic merge sorts it with log2(n) compare-exchange steps.
+            The full sort builds sorted runs of size 2, 4, 8 … N, merging pairs of runs in opposite directions.
+            Complexity: Work O(N log² N), Span O(log² N). Data-independent → no divergence; excellent for small sizes in
+            shared memory and as the first stage of a merge sort.
+            Code (global memory, N = power of two, one launch per step)
+                __global__ void bitonic_step(int* a, unsigned j, unsigned k) {
+                    unsigned i   = blockIdx.x * blockDim.x + threadIdx.x;
+                    unsigned ixj = i ^ j;                          // partner index
+                    if (ixj > i) {                                 // each pair is handled once
+                        bool ascending = ((i & k) == 0);           // direction of this run
+                        if ((a[i] > a[ixj]) == ascending) {        // out of order → swap
+                            int t = a[i]; a[i] = a[ixj]; a[ixj] = t;
+                        }
+                    }
+                }
+                // host (N = 2^m, N >= 256)
+                for (unsigned k = 2; k <= N; k <<= 1)              // size of the runs being merged
+                    for (unsigned j = k >> 1; j > 0; j >>= 1)      // compare distance
+                        bitonic_step<<<N / 256, 256>>>(d_a, j, k);
+            Optimization: when j < blockDim.x every partner is inside the same block → do all those steps in shared memory
+            in one kernel (far fewer launches and global memory passes).
+            N not a power of two: pad with the largest value (INT_MAX) up to the next power of two.
+        Strategy 3: Radix Sort (LSD)   ← the fastest GPU sort for integer and float keys
+            Idea: sort by the least significant digit first (digit = r bits, e.g. r = 4 → 16 buckets), then by the next digit,
+            up to the most significant digit. Each pass must be STABLE; then the whole sort is correct.
+            One pass (digit d):
+                1. Histogram: each block counts how many of its keys have each digit value.
+                2. Exclusive scan of the counts in digit-major order (all blocks' counts for digit 0, then digit 1, …)
+                   → the start offset of every (digit, block) pair.
+                3. Scatter: each key goes to offset[digit][block] + its rank among the keys with the same digit in its block.
+            Example (r = 1 bit, 3-bit keys):  [5, 2, 7, 1, 4] = [101, 010, 111, 001, 100]
+                bit 0:  zeros [2, 4]     ones [5, 7, 1]   → [2, 4, 5, 7, 1]
+                bit 1:  zeros [4, 5, 1]  ones [2, 7]      → [4, 5, 1, 2, 7]
+                bit 2:  zeros [1, 2]     ones [4, 5, 7]   → [1, 2, 4, 5, 7] ✓
+            Complexity: Work O(N · b/r) for b-bit keys, Span O((b/r) · log N). 32-bit keys with r = 8 → only 4 passes.
+            Code: radix sort of one block, 1 bit per pass (the building block of radix sort; uses blockInclusiveScan from section 3)
+                __global__ void radix_sort_block(unsigned* keys, int n) {        // n <= blockDim.x
+                    extern __shared__ unsigned s[];
+                    int tid = threadIdx.x;
+                    unsigned key = (tid < n) ? keys[tid] : 0xffffffffu;          // padding = largest key → ends up last
+                    for (int bit = 0; bit < 32; bit++) {
+                        int isOne = (key >> bit) & 1;
+                        int totalOnes;
+                        int onesBefore  = blockInclusiveScan(isOne, totalOnes) - isOne;   // exclusive scan of the 1-flags
+                        int zerosBefore = tid - onesBefore;
+                        int totalZeros  = blockDim.x - totalOnes;
+                        int dst = isOne ? totalZeros + onesBefore : zerosBefore;          // stable split: 0s first, then 1s
+                        s[dst] = key;
+                        __syncthreads();
+                        key = s[tid];
+                        __syncthreads();
+                    }
+                    if (tid < n) keys[tid] = key;
+                }
+                // radix_sort_block<<<1, 1024, 1024 * sizeof(unsigned)>>>(d_keys, n);
+            Device-wide radix sort = the same 3 steps with many blocks: per-block digit histograms → one global scan →
+            per-block stable scatter. Production version (Onesweep) uses decoupled look-back again:
+                cub::DeviceRadixSort::SortKeys (d_temp, tempBytes, d_keys_in, d_keys_out, n);
+                cub::DeviceRadixSort::SortPairs(d_temp, tempBytes, d_keys_in, d_keys_out, d_vals_in, d_vals_out, n);
+                thrust::sort(thrust::device, d_keys, d_keys + n);                    // uses radix sort for primitive types
+                thrust::sort_by_key(thrust::device, d_keys, d_keys + n, d_vals);
+            Tip: if the keys only use the low k bits, pass begin_bit = 0, end_bit = k to CUB → fewer passes.
+        Strategy 4: Parallel Merge and Merge Path
+            Merge two sorted arrays A (size m) and B (size n) into C (size m + n).
+            Rank idea: A[i] ends at position i + (number of B elements <  A[i])
+                       B[j] ends at position j + (number of A elements <= B[j])
+            Using < on one side and <= on the other gives unique positions and a stable result (A wins ties).
+            Code (one thread per output element; simple and correct)
+                __device__ int lower_bound_dev(const int* a, int n, int x) {     // first index with a[idx] >= x
+                    int lo = 0, hi = n;
+                    while (lo < hi) { int mid = (lo + hi) / 2; if (a[mid] < x) lo = mid + 1; else hi = mid; }
+                    return lo;
+                }
+                __device__ int upper_bound_dev(const int* a, int n, int x) {     // first index with a[idx] > x
+                    int lo = 0, hi = n;
+                    while (lo < hi) { int mid = (lo + hi) / 2; if (a[mid] <= x) lo = mid + 1; else hi = mid; }
+                    return lo;
+                }
+                __global__ void merge_rank(const int* A, int m, const int* B, int n, int* C) {
+                    int t = blockIdx.x * blockDim.x + threadIdx.x;
+                    if (t < m) {
+                        C[t + lower_bound_dev(B, n, A[t])] = A[t];
+                    } else if (t < m + n) {
+                        int j = t - m;
+                        C[j + upper_bound_dev(A, m, B[j])] = B[j];
+                    }
+                }
+            Complexity: Work O((m+n) log(m+n)), Span O(log(m+n)). The writes are scattered.
+            Merge Path (load-balanced, what libraries use):
+                Picture the merge as a path through an m × n grid. Cut the path on equally spaced diagonals (every P outputs).
+                A binary search along each diagonal finds where the path crosses it, so every thread (or block) gets exactly
+                P outputs to merge sequentially → equal work and contiguous writes.
+                // how many elements of A are among the first `diag` outputs (A wins ties)
+                __device__ int merge_path_search(const int* A, int m, const int* B, int n, int diag) {
+                    int lo = max(0, diag - n), hi = min(diag, m);
+                    while (lo < hi) {
+                        int i = (lo + hi) / 2;                    // try: i elements from A, diag - i from B
+                        if (A[i] <= B[diag - 1 - i]) lo = i + 1; else hi = i;
+                    }
+                    return lo;
+                }
+                Thread k then merges outputs [k·P, (k+1)·P) starting from A[a_k] and B[k·P − a_k] with a normal sequential merge.
+            GPU merge sort = block-level sort of tiles (bitonic or radix in shared memory) + log2(N / tile) rounds of merge-path merges.
+            Libraries: thrust::merge, cub::DeviceMergeSort::SortKeys (supports custom comparators).
+        Strategy 5: Sample Sort
+            1. Take a random sample, sort it, pick P−1 splitters.  2. Each element finds its bucket by binary search (a histogram).
+            3. Scan the bucket counts and scatter (like one big radix pass).  4. Sort each bucket independently (in shared memory).
+            Good for large keys or custom comparators; its performance depends on how well the splitters balance the buckets.
+        Strategy 6: Segmented Sort and Top-k
+            Segmented sort: sort many small independent arrays at once (per-row sort, per-graph sort):
+                cub::DeviceSegmentedRadixSort::SortKeys(..., numSegments, d_offsets, d_offsets + 1);
+            Top-k: you rarely need a full sort. Radix select finds the k-th value with a histogram per digit (no full sort),
+            or keep a small sorted list per thread/warp and merge.
+    5. Common Errors and Their Solutions
+        Error                               Cause                                           Solution
+        Not stable                          A pass of radix sort reorders equal digits      Use a stable split (scan-based ranks)
+        Wrong order for negative numbers    Radix sort on raw signed/float bits             Apply the sign-bit / float bit transform
+        Non-power-of-two size               Bitonic network assumes 2^m elements            Pad with +∞ (INT_MAX) or use a general network
+        Race in compare-exchange            Two threads touch the same element in one step  One thread per pair (ixj > i), barrier between steps
+        Merge position collisions           Same tie rule used on both sides                < on one side, <= on the other
+        Too many kernel launches            One launch per bitonic step                     Do the small steps in shared memory
+        Temporary memory not allocated      CUB needs a scratch buffer                      Use the two-call pattern (size query first)
+        Sorting a large payload             Moving big structs every pass                   Sort (key, index) pairs, then gather
+    6. Strategy Selection
+        Workload                                Recommended starting strategy
+        Integer / float keys, large N           Radix sort (CUB DeviceRadixSort)
+        Keys with few significant bits          Radix sort with begin_bit / end_bit
+        Custom comparator                       Merge sort (CUB DeviceMergeSort / thrust::sort with comparator)
+        Small arrays inside a block             Bitonic sort in shared memory or registers
+        Many small independent arrays           Segmented sort
+        Only the k largest elements             Radix select / top-k, not a full sort
+        Merging two sorted arrays               Merge Path
+    7. Complete Sorting Execution Pipeline (radix sort, one pass per digit)
+             Input Keys
+                  |
+                  v
+          Extract Digit (r bits)
+                  |
+                  v
+        Per-Block Digit Histogram
+                  |
+                  v
+      Exclusive Scan of All Counts
+                  |
+                  v
+     Stable Local Rank (block scan)
+                  |
+                  v
+      Scatter to Global Positions
+                  |
+                  v
+        Next Digit (swap buffers)
+                  |
+                  v
+             Sorted Keys
+    8. Key Concepts to Remember
+        1. Sorting network: a fixed, data-independent sequence of compare-exchange steps (odd-even, bitonic).
+        2. Bitonic sort: O(N log² N) work, very regular, good for small sizes and shared memory.
+        3. Radix sort: digit-by-digit, stable, built from Histogram + Scan + Scatter. The fastest GPU sort for primitive keys.
+        4. LSD: least significant digit first; each pass must be stable.
+        5. Merge Path: equal-size pieces of a merge found by binary search on diagonals.
+        6. Stability: equal keys keep their input order.
+        7. Key-value sort: the payload moves with the key.
+        8. Float/signed transform: makes unsigned bit order equal to numeric order.
+        9. Use CUB/Thrust as the baseline before writing your own sort.
+
+9. Matrix Multiplication (Tiling)  ✏️ (completed)
+    Definition:
+    Matrix multiplication calculates the product of two matrices. Tiling divides matrices into smaller blocks to improve data reuse and reduce global memory access.
+    Example:  Matrix A × Matrix B = Matrix C
+        Each output element is calculated using a row from matrix A and a column from matrix B.
+    How to say it:   "Tiling divides matrices into smaller blocks so threads can reuse data efficiently."
+    🆕 Formula: C[i][j] = Σ_k A[i][k] · B[k][j]      A is M×K, B is K×N, C is M×N  (row-major in this section)
+       FLOPs = 2·M·N·K (one multiply + one add per term).   Work O(M·N·K), Span O(log K) with a tree sum.
+    2. Applications
+        - Neural networks: every Linear / fully-connected layer is a GEMM; attention uses Q·Kᵀ and P·V.
+        - Convolution via im2col (turns a convolution into a GEMM).
+        - Scientific computing: dense linear algebra (LU, QR, eigenvalue solvers), simulations.
+        - Graphics and robotics: transforms; recommender systems: embedding products.
+    3. What Problems Does Tiling Solve?
+        Problem 1: Very low data reuse in the naive kernel → memory-bound
+            Each thread computes one C element and reads a whole row of A and a whole column of B from global memory:
+            2K loads (8K bytes) for 2K FLOPs → arithmetic intensity ≈ 0.25 FLOP/byte, far below the roofline ridge point
+            of a modern GPU (tens of FLOP/byte). Every element of A is read N times and every element of B M times.
+            Solution: Shared-memory tiling. A TILE×TILE tile is loaded once and used TILE times →
+                      global traffic drops by a factor of TILE (intensity ≈ TILE/4 FLOP/byte for fp32: TILE = 32 → about 8).
+        Problem 2: Shared memory becomes the next bottleneck
+            In the tiled kernel every FMA still needs 2 shared-memory loads.
+            Solution: Register tiling (thread coarsening): each thread computes a TM×TN micro-tile of C (for example 8×8),
+                      keeping fragments of A and B in registers → each shared value is reused TM or TN times.
+        Problem 3: Uncoalesced global loads
+            Solution: map threadIdx.x to the column (contiguous addresses), load tiles row by row, use float4 loads.
+        Problem 4: Bank conflicts when reading tile columns
+            Solution: padding (TILE + 1) or swizzled (XOR) layouts.
+        Problem 5: Waiting for the next tile
+            Solution: double buffering: load tile k+1 while computing tile k
+                      (cp.async on Ampere and newer, TMA on Hopper, with several pipeline stages).
+        Problem 6: Sizes that are not multiples of the tile
+            Solution: bounds checks with zero fill for out-of-range elements (0 is the identity of the sum).
+        Problem 7: CUDA cores cannot reach the real peak
+            The FP16/BF16/TF32/FP8 peak of the Tensor Cores is many times the FP32 peak of the normal cores.
+            Solution: WMMA / MMA instructions, or cuBLAS / cuBLASLt / CUTLASS.
+    4. Matrix Multiplication Implementation Strategies
+        Strategy 1: Naive (one thread per output element)
+            __global__ void sgemm_naive(int M, int N, int K, const float* A, const float* B, float* C) {
+                int row = blockIdx.y * blockDim.y + threadIdx.y;
+                int col = blockIdx.x * blockDim.x + threadIdx.x;   // threadIdx.x → column → coalesced B reads and C writes
+                if (row < M && col < N) {
+                    float acc = 0.0f;
+                    for (int k = 0; k < K; k++) acc += A[row * K + k] * B[k * N + col];
+                    C[row * N + col] = acc;
+                }
+            }
+            // dim3 block(32, 32);  dim3 grid((N + 31) / 32, (M + 31) / 32);
+            If you map threadIdx.x to the ROW instead, neighbouring threads read addresses K floats apart → uncoalesced, several times slower.
+        Strategy 2: Shared-Memory Tiling
+            constexpr int TILE = 32;
+            __global__ void sgemm_tiled(int M, int N, int K, const float* __restrict__ A,
+                                        const float* __restrict__ B, float* __restrict__ C) {
+                __shared__ float As[TILE][TILE];
+                __shared__ float Bs[TILE][TILE];
+                int tx = threadIdx.x, ty = threadIdx.y;
+                int row = blockIdx.y * TILE + ty;
+                int col = blockIdx.x * TILE + tx;
+                float acc = 0.0f;
+                for (int t = 0; t < (K + TILE - 1) / TILE; t++) {
+                    int aCol = t * TILE + tx;
+                    int bRow = t * TILE + ty;
+                    As[ty][tx] = (row < M && aCol < K) ? A[row * K + aCol] : 0.0f;   // zero fill outside the matrix
+                    Bs[ty][tx] = (bRow < K && col < N) ? B[bRow * N + col] : 0.0f;
+                    __syncthreads();                             // the tile is completely loaded
+                    #pragma unroll
+                    for (int k = 0; k < TILE; k++) acc += As[ty][k] * Bs[k][tx];
+                    __syncthreads();                             // everyone is done before the tile is overwritten
+                }
+                if (row < M && col < N) C[row * N + col] = acc;
+            }
+            // dim3 block(TILE, TILE);  dim3 grid((N + TILE - 1) / TILE, (M + TILE - 1) / TILE);
+            Banks: As[ty][k] is the same address for the whole warp (broadcast); Bs[k][tx] is consecutive → no conflicts.
+        Strategy 3: 2D Register Tiling (each thread computes TM × TN outputs)
+            constexpr int BM = 64, BN = 64, BK = 8, TM = 4, TN = 4;      // (BM/TM)·(BN/TN) = 256 threads per block
+            __global__ void sgemm_regtile(int M, int N, int K, const float* __restrict__ A,
+                                          const float* __restrict__ B, float* __restrict__ C) {
+                __shared__ float As[BK][BM];                 // A tile stored transposed: As[k][m]
+                __shared__ float Bs[BK][BN];
+                int tid  = threadIdx.x;                      // 0 … 255
+                int tRow = tid / (BN / TN);                  // 0 … 15
+                int tCol = tid % (BN / TN);                  // 0 … 15
+                int blockRow = blockIdx.y * BM, blockCol = blockIdx.x * BN;
+                float acc[TM][TN] = {};
+                float aFrag[TM], bFrag[TN];
+                for (int k0 = 0; k0 < K; k0 += BK) {
+                    for (int l = tid; l < BM * BK; l += 256) {           // A tile: 512 values, 2 per thread
+                        int m = l / BK, k = l % BK;
+                        int gr = blockRow + m, gc = k0 + k;
+                        As[k][m] = (gr < M && gc < K) ? A[gr * K + gc] : 0.0f;
+                    }
+                    for (int l = tid; l < BK * BN; l += 256) {           // B tile: 512 values, 2 per thread
+                        int k = l / BN, n = l % BN;
+                        int gr = k0 + k, gc = blockCol + n;
+                        Bs[k][n] = (gr < K && gc < N) ? B[gr * N + gc] : 0.0f;
+                    }
+                    __syncthreads();
+                    #pragma unroll
+                    for (int k = 0; k < BK; k++) {
+                        #pragma unroll
+                        for (int i = 0; i < TM; i++) aFrag[i] = As[k][tRow * TM + i];     // into registers
+                        #pragma unroll
+                        for (int j = 0; j < TN; j++) bFrag[j] = Bs[k][tCol * TN + j];
+                        #pragma unroll
+                        for (int i = 0; i < TM; i++)
+                            #pragma unroll
+                            for (int j = 0; j < TN; j++)
+                                acc[i][j] += aFrag[i] * bFrag[j];        // TM·TN FMAs for only TM + TN shared loads
+                    }
+                    __syncthreads();
+                }
+                for (int i = 0; i < TM; i++)
+                    for (int j = 0; j < TN; j++) {
+                        int r = blockRow + tRow * TM + i, c = blockCol + tCol * TN + j;
+                        if (r < M && c < N) C[r * N + c] = acc[i][j];
+                    }
+            }
+            // dim3 block(256);  dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
+            Ratio: per k step a thread does 16 FMAs for 8 shared loads (tiled kernel: 1 FMA per 2 loads) → 4× better.
+            Fast kernels use BM = BN = 128, BK = 8–16, TM = TN = 8 and float4 loads.
+        Strategy 4: Vectorized Loads, Double Buffering, Warp Tiling
+            - float4 loads/stores for the tiles (needs K and N multiples of 4 and aligned pointers).
+            - Two shared-memory buffers: compute on one while the next tile is loaded into the other (cp.async / TMA).
+            - Warp tiling: an extra level between block and thread so each warp works on its own sub-tile (better register and
+              shared-memory locality). This is the structure of CUTLASS.
+            Approximate ladder from the well-known step-by-step SGEMM write-ups (relative to cuBLAS, it varies by GPU):
+                naive ≈ 1–2%,  coalesced ≈ 8%,  shared tiling ≈ 12%,  1D register tiling ≈ 35%,  2D register tiling ≈ 65–70%,
+                + vectorized loads ≈ 75–80%,  + warp tiling and tuning ≈ 90%+.  Measure on your own GPU.
+        Strategy 5: Tensor Cores with WMMA (compute capability 7.0+)
+            #include <mma.h>
+            #include <cuda_fp16.h>
+            using namespace nvcuda;
+            // C (M×N, float) = A (M×K, half, row-major) × B (K×N, half, row-major); M, N, K multiples of 16.
+            // One warp computes one 16×16 tile of C.
+            __global__ void gemm_wmma(int M, int N, int K, const half* A, const half* B, float* C) {
+                int tileM = blockIdx.y * blockDim.y + threadIdx.y;              // tile row
+                int tileN = (blockIdx.x * blockDim.x + threadIdx.x) / 32;       // tile column (one per warp)
+                if (tileM * 16 >= M || tileN * 16 >= N) return;                 // the whole warp leaves together
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> aFrag;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> bFrag;
+                wmma::fragment<wmma::accumulator, 16, 16, 16, float> cFrag;
+                wmma::fill_fragment(cFrag, 0.0f);
+                for (int k = 0; k < K; k += 16) {
+                    wmma::load_matrix_sync(aFrag, A + tileM * 16 * K + k, K);   // leading dimension of A = K
+                    wmma::load_matrix_sync(bFrag, B + k * N + tileN * 16, N);   // leading dimension of B = N
+                    wmma::mma_sync(cFrag, aFrag, bFrag, cFrag);                  // 16×16×16 multiply-accumulate on Tensor Cores
+                }
+                wmma::store_matrix_sync(C + tileM * 16 * N + tileN * 16, cFrag, N, wmma::mem_row_major);
+            }
+            // dim3 block(128, 4) → 4×4 warps = 16 tiles per block;  dim3 grid((N / 16 + 3) / 4, (M / 16 + 3) / 4);
+            The fragments are loaded straight from global memory here; real kernels stage the tiles in shared memory first.
+            Lower level: mma.sync PTX, and wgmma (Hopper) / tcgen05 (Blackwell) used by CUTLASS and cuBLAS.
+        Strategy 6: cuBLAS (the production answer)
+            #include <cublas_v2.h>                     // link with -lcublas
+            cublasHandle_t h;  cublasCreate(&h);
+            const float alpha = 1.0f, beta = 0.0f;
+            // cuBLAS is column-major. Row-major C = A·B has the same memory layout as column-major Cᵀ = Bᵀ·Aᵀ,
+            // so pass B first, then A, and swap M and N:
+            cublasSgemm(h, CUBLAS_OP_N, CUBLAS_OP_N, N, M, K, &alpha, d_B, N, d_A, K, &beta, d_C, N);
+            // Allow TF32 Tensor Cores for FP32 data (Ampere+):  cublasSetMathMode(h, CUBLAS_TF32_TENSOR_OP_MATH);
+            // FP16/BF16 data: cublasGemmEx(...) or cuBLASLt (fusion of bias + activation in the epilogue)
+            cublasDestroy(h);
+    5. Common Errors and Their Solutions
+        Error                               Cause                                           Solution
+        Wrong results at the edges          M, N, K not multiples of the tile               Bounds checks + zero fill
+        Missing second __syncthreads        Tile overwritten while others still read it     Barrier at the end of each tile loop
+        Uncoalesced loads                   threadIdx.x mapped to the row                   Map threadIdx.x to the column
+        Bank conflicts                      Column reads of a shared tile                   Padding or transposed / swizzled layout
+        Register spills                     Micro-tile too large (TM·TN too big)            Check -Xptxas -v, reduce TM/TN
+        Low occupancy                       Too much shared memory per block                Tune BM, BN, BK
+        Wrong cuBLAS result                 Row-major data passed as column-major           Swap A/B and M/N (or use transposes)
+        Precision surprise                  TF32 / FP16 has fewer mantissa bits             Compare with tolerances, accumulate in FP32
+    6. Strategy Selection
+        Need                                    Recommended starting strategy
+        Learning                                Naive → tiled → register tiling → WMMA (one step at a time)
+        Production FP32 / FP16 / BF16 GEMM      cuBLAS / cuBLASLt
+        Custom fused GEMM (epilogue, layouts)   CUTLASS
+        Many small matrices                     Batched GEMM: cublasSgemmStridedBatched
+        Very small fixed sizes inside a kernel  Register-only code or WMMA in your own kernel
+    7. Complete Matrix Multiplication Execution Pipeline
+          A, B in Global Memory
+                  |
+                  v
+       Block computes a BM × BN tile of C
+                  |
+                  v
+      Load A and B tiles → Shared Memory   (double buffered)
+                  |
+                  v
+          __syncthreads()
+                  |
+                  v
+      Load fragments → Registers
+                  |
+                  v
+      FMA micro-tile (CUDA cores) or MMA (Tensor Cores)
+                  |
+                  v
+      Next K tile (repeat)
+                  |
+                  v
+      Write C tile (+ fused epilogue: bias, activation)
+    8. Key Concepts to Remember
+        1. FLOPs = 2·M·N·K.
+        2. Arithmetic intensity decides memory-bound or compute-bound (roofline).
+        3. Shared-memory tiling: reuse each loaded value TILE times.
+        4. Register tiling: each thread computes a micro-tile → fewer shared loads per FMA.
+        5. Coalescing: threadIdx.x along contiguous memory.
+        6. Double buffering: overlap loading the next tile with computing the current one.
+        7. Tensor Cores: matrix instructions on 16×16 (and larger) tiles in reduced precision with FP32 accumulation.
+        8. cuBLAS is column-major.
+        9. Always compare with cuBLAS (% of cuBLAS) and with the GPU peak (% of peak FLOPs).
+
+10. Sparse and Graph Algorithms  ✏️ (completed)
+    Definition:  Sparse algorithms process data structures that contain many zeros or very few useful elements. Graph algorithms process nodes and connections between them.
+    Example:
+        - Sparse Matrix: A matrix containing mostly zeros.
+        - Graph Traversal: Visiting connected nodes in a graph.
+        How to say it: "These algorithms process irregular data, such as sparse matrices and graph connections."
+    🆕 Why they are hard on GPUs: irregular memory access (following indices), load imbalance (rows or vertices of very
+       different sizes), low arithmetic intensity, and data-dependent control flow.
+    2. Sparse Storage Formats
+        Example matrix (4×4, nnz = 6):
+            [ 5 0 0 1 ]
+            [ 0 8 0 0 ]
+            [ 0 0 3 0 ]
+            [ 0 6 0 2 ]
+        COO:  row = [0 0 1 2 3 3]   col = [0 3 1 2 1 3]   val = [5 1 8 3 6 2]
+              Simple, any order, easy to build; SpMV needs atomics (or a sort by row).
+        CSR:  rowPtr = [0 2 3 4 6]   col = [0 3 1 2 1 3]   val = [5 1 8 3 6 2]
+              Row r is stored in [rowPtr[r], rowPtr[r+1]). rowPtr = exclusive scan of the row lengths (Scan again!).
+              The default format for SpMV and for graphs.
+        CSC:  the same as CSR but by columns (good for Aᵀ·x and for column access).
+        ELL:  every row padded to the longest row length, stored column-major → perfectly coalesced, but wastes memory
+              when one row is much longer than the others.
+        HYB / SELL-C-σ: ELL for the regular part + COO for the long rows; or ELL per slice of C rows sorted by length.
+        BSR:  CSR of small dense blocks (e.g. 4×4) → dense math (even Tensor Cores) inside every block.
+        Graph in CSR: rowPtr = start of each vertex's neighbour list, col = neighbour ids (all adjacency lists in one array).
+    3. What Problems Do Sparse and Graph Algorithms Face?
+        Problem 1: Irregular reads (x[col[j]] is a gather)
+            Solution: reorder the matrix/graph (RCM, sort by degree) to improve locality, read-only cache, keep x in L2.
+        Problem 2: Load imbalance
+            Real graphs follow power laws: one vertex has 10,000 neighbours while most have 3. With one thread per row the
+            whole warp waits for the slowest thread.
+            Solution: warp per row (vector CSR), binning rows by length, merge-based SpMV (merge path over rowPtr and nnz),
+                      edge-parallel processing.
+        Problem 3: Uncoalesced access in scalar CSR
+            Lane i reads row i and lane i+1 reads row i+1, which starts far away → many transactions.
+            Solution: warp per row: the 32 lanes read 32 consecutive nonzeros.
+        Problem 4: Write conflicts in graph algorithms
+            Two vertices discover the same neighbour at the same time.
+            Solution: atomics (atomicCAS, atomicMin), or benign races when the write is idempotent (every writer writes the same value).
+        Problem 5: Frontier size changes every iteration
+            Solution: build the next frontier with compaction or a warp-aggregated atomic queue.
+        Problem 6: Low arithmetic intensity
+            SpMV does 2 FLOPs per nonzero for about 12 bytes (val 4 + col 4 + x 4) → memory-bound. Measure it in GB/s, not FLOP/s.
+    4. SpMV (y = A·x) Implementation Strategies
+        Strategy 1: Scalar CSR (one thread per row)
+            __global__ void spmv_csr_scalar(int rows, const int* __restrict__ rowPtr, const int* __restrict__ col,
+                                            const float* __restrict__ val, const float* __restrict__ x, float* __restrict__ y) {
+                int r = blockIdx.x * blockDim.x + threadIdx.x;
+                if (r < rows) {
+                    float sum = 0.0f;
+                    for (int j = rowPtr[r]; j < rowPtr[r + 1]; j++) sum += val[j] * x[col[j]];
+                    y[r] = sum;
+                }
+            }
+            Good for short, similar rows. Bad for long or very uneven rows.
+        Strategy 2: Vector CSR (one warp per row)
+            __global__ void spmv_csr_vector(int rows, const int* __restrict__ rowPtr, const int* __restrict__ col,
+                                            const float* __restrict__ val, const float* __restrict__ x, float* __restrict__ y) {
+                int row  = (blockIdx.x * blockDim.x + threadIdx.x) / 32;   // one warp per row
+                int lane = threadIdx.x & 31;
+                if (row >= rows) return;                                    // the whole warp leaves together
+                float sum = 0.0f;
+                for (int j = rowPtr[row] + lane; j < rowPtr[row + 1]; j += 32)
+                    sum += val[j] * x[col[j]];                              // 32 consecutive nonzeros → coalesced
+                sum = warpReduceSum(sum);
+                if (lane == 0) y[row] = sum;
+            }
+            // threads = 256, blocks = (rows * 32 + 255) / 256
+            Short rows (2–4 nonzeros) waste most of the warp → use 2, 4, 8 or 16 threads per row, chosen from the average row length.
+        Strategy 3: COO with atomics (one thread per nonzero → perfect balance)
+            __global__ void spmv_coo(int nnz, const int* row, const int* col, const float* val, const float* x, float* y) {
+                int j = blockIdx.x * blockDim.x + threadIdx.x;
+                if (j < nnz) atomicAdd(&y[row[j]], val[j] * x[col[j]]);    // y must be zeroed first
+            }
+            If the entries are sorted by row, a segmented reduction (section 12) replaces most of the atomics.
+        Strategy 4: cuSPARSE (production)
+            #include <cusparse.h>                 // link with -lcusparse
+            cusparseHandle_t h;  cusparseCreate(&h);
+            cusparseSpMatDescr_t matA;  cusparseDnVecDescr_t vecX, vecY;
+            cusparseCreateCsr(&matA, rows, cols, nnz, d_rowPtr, d_col, d_val,
+                              CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_BASE_ZERO, CUDA_R_32F);
+            cusparseCreateDnVec(&vecX, cols, d_x, CUDA_R_32F);
+            cusparseCreateDnVec(&vecY, rows, d_y, CUDA_R_32F);
+            float alpha = 1.0f, beta = 0.0f;  size_t bufSize = 0;  void* d_buf = nullptr;
+            cusparseSpMV_bufferSize(h, CUSPARSE_OPERATION_NON_TRANSPOSE, &alpha, matA, vecX, &beta, vecY,
+                                    CUDA_R_32F, CUSPARSE_SPMV_ALG_DEFAULT, &bufSize);
+            cudaMalloc(&d_buf, bufSize);
+            cusparseSpMV(h, CUSPARSE_OPERATION_NON_TRANSPOSE, &alpha, matA, vecX, &beta, vecY,
+                         CUDA_R_32F, CUSPARSE_SPMV_ALG_DEFAULT, d_buf);
+    5. Graph Algorithms
+        Algorithm 1: BFS (level-synchronous, top-down, frontier queue)
+            // dist[v] = -1 means "not visited yet"
+            __global__ void bfs_step(const int* __restrict__ rowPtr, const int* __restrict__ col,
+                                     const int* __restrict__ frontier, int frontierSize,
+                                     int* next, int* nextSize, int* dist, int level) {
+                int t = blockIdx.x * blockDim.x + threadIdx.x;
+                if (t >= frontierSize) return;
+                int u = frontier[t];
+                for (int j = rowPtr[u]; j < rowPtr[u + 1]; j++) {
+                    int v = col[j];
+                    if (atomicCAS(&dist[v], -1, level + 1) == -1) {   // only the first thread that discovers v wins
+                        int pos = atomicAdd(nextSize, 1);             // (atomicAggInc is faster)
+                        next[pos] = v;
+                    }
+                }
+            }
+            // host
+            //   fill d_dist with -1 (cudaMemset with 0xFF gives -1 for int), set dist[src] = 0, frontier = {src}
+            int size = 1, level = 0;
+            while (size > 0) {
+                cudaMemset(d_nextSize, 0, sizeof(int));
+                bfs_step<<<(size + 255) / 256, 256>>>(d_rowPtr, d_col, d_frontier, size, d_next, d_nextSize, d_dist, level);
+                cudaMemcpy(&size, d_nextSize, sizeof(int), cudaMemcpyDeviceToHost);   // also synchronizes
+                std::swap(d_frontier, d_next);
+                level++;
+            }
+            Complexity: Work O(V + E), Span O(D · log V) where D = diameter (number of levels).
+            Load imbalance: one thread per frontier vertex → a high-degree vertex stalls its warp. Better: warp per vertex for
+            large degrees, or expand all frontier edges evenly with a scan of the degrees (load-balanced expansion, as in Gunrock).
+            Direction-optimizing BFS (Beamer): when the frontier gets large, switch to bottom-up: every UNVISITED vertex checks
+            whether any of its neighbours is in the frontier and stops at the first one → far fewer edge checks in the middle levels.
+        Algorithm 2: SSSP with Bellman-Ford (atomicMin relaxation)
+            // dist[src] = 0, all others INT_MAX. Graph in CSR with edge weights w[] (no negative cycles).
+            __global__ void bellman_ford_step(int V, const int* rowPtr, const int* col, const int* w, int* dist, int* changed) {
+                int u = blockIdx.x * blockDim.x + threadIdx.x;
+                if (u >= V) return;
+                int du = dist[u];
+                if (du == INT_MAX) return;                       // not reached yet
+                for (int j = rowPtr[u]; j < rowPtr[u + 1]; j++) {
+                    int nd = du + w[j];
+                    if (nd < dist[col[j]]) {                     // cheap check first, then the atomic
+                        if (atomicMin(&dist[col[j]], nd) > nd) *changed = 1;
+                    }
+                }
+            }
+            // host: do { set changed = 0; launch; copy changed back; } while (changed);   at most V-1 rounds
+            Better in practice: process only the vertices whose distance changed (a frontier), and Delta-Stepping
+            (buckets of width Δ), the parallel version of Dijkstra.
+        Algorithm 3: Connected Components (label propagation)
+            // every vertex starts with label = its own id; repeat until nothing changes (undirected graph: store both directions)
+            __global__ void cc_step(int V, const int* rowPtr, const int* col, int* label, int* changed) {
+                int u = blockIdx.x * blockDim.x + threadIdx.x;
+                if (u >= V) return;
+                int best = label[u];
+                for (int j = rowPtr[u]; j < rowPtr[u + 1]; j++) best = min(best, label[col[j]]);
+                if (best < label[u]) { atomicMin(&label[u], best); *changed = 1; }
+            }
+            Needs O(diameter) rounds. Faster: Shiloach-Vishkin / Afforest (hooking + pointer jumping, Union-Find ideas) → O(log V) rounds.
+        Algorithm 4: PageRank
+            PageRank is repeated SpMV:  pr_new = (1 − d)/V + d · Σ over in-neighbours u of pr[u] / outDegree[u]
+            Repeat until ‖pr_new − pr‖ < ε (that check is a Reduction).
+            Pull version: each vertex reads its in-neighbours (graph in CSC) → no atomics. Push version needs atomicAdd.
+        Algorithm 5: Triangle Counting
+            For every edge (u, v) with u < v, count the common neighbours w > v by intersecting the two sorted neighbour lists
+            (merge or binary search), then reduce the counts. Used in social network analysis.
+    6. Common Errors and Their Solutions
+        Error                               Cause                                           Solution
+        Out-of-bounds in CSR                rowPtr has rows entries instead of rows+1       rowPtr must have rows + 1 entries
+        Duplicate vertices in the frontier  Two threads discover the same vertex            atomicCAS on dist / visited
+        Missing reset                       nextSize / changed not reset each iteration     cudaMemset before each launch
+        Load imbalance                      Power-law degrees with thread per vertex        Warp per vertex, binning, edge-parallel
+        Integer overflow in SSSP            INT_MAX + w                                     Skip unreached vertices (du == INT_MAX)
+        Race in label propagation           Reading and writing labels in the same round    Accept monotonic (min) races or use two arrays
+        Slow host loop                      cudaMemcpy of the frontier size every level     Graphs / device-side loop for many tiny levels
+        Wrong format for the access         Pull algorithm on CSR (out-edges)               Use CSC (in-edges) for pull, CSR for push
+    7. Strategy Selection
+        Workload                                Recommended starting strategy
+        SpMV, short uniform rows                Scalar CSR or ELL
+        SpMV, long or uneven rows               Vector CSR, merge-based SpMV, or cuSPARSE
+        SpMV, mostly regular + few long rows    HYB / SELL-C-σ
+        BFS on small-world graphs               Direction-optimizing BFS
+        BFS on road networks (large diameter)   Top-down with load-balanced expansion
+        Shortest paths                          Delta-Stepping (or frontier Bellman-Ford)
+        Production graph analytics              cuGraph / Gunrock
+    8. Complete Sparse / Graph Execution Pipeline
+          Graph or Matrix (COO from file)
+                  |
+                  v
+       Sort by row + Scan of row lengths  → CSR
+                  |
+                  v
+      Assign work (thread / warp / edge-parallel)
+                  |
+                  v
+      Gather neighbours / x[col[j]]
+                  |
+                  v
+      Compute + Atomics / Reduction
+                  |
+                  v
+      Build next frontier (Compaction)
+                  |
+                  v
+      Converged? → no: repeat   yes: result
+    9. Key Concepts to Remember
+        1. CSR: rowPtr (rows + 1 entries) + col + val. rowPtr is a scan of the row lengths.
+        2. COO, CSC, ELL, HYB, BSR: choose the format for the access pattern.
+        3. Load imbalance is the main enemy: power-law degrees.
+        4. Vector CSR: a warp per row gives coalesced loads.
+        5. SpMV is memory-bound: about 12 bytes per 2 FLOPs.
+        6. Frontier: the active vertices of one iteration, built with compaction.
+        7. atomicCAS / atomicMin resolve discovery and relaxation conflicts.
+        8. Direction-optimizing BFS: switch between push (top-down) and pull (bottom-up).
+        9. Libraries: cuSPARSE, cuGraph, Gunrock.
+
+
+11. Matrix Transpose 🆕
+    Definition: out[j][i] = in[i][j]. There is no arithmetic at all: it is a pure memory-movement problem, which makes it
+                the best exercise for coalescing and shared-memory bank conflicts.
+    How to say it: "Transpose reads rows and writes columns, so we use a shared-memory tile to make both sides coalesced."
+    2. Applications
+        - Changing layouts between kernels (row-major ↔ column-major, NCHW ↔ NHWC).
+        - Preparing operands for GEMM, FFT (2D FFT = row FFTs + transpose + row FFTs), attention (Kᵀ).
+    3. What Problems Does Transpose Solve?
+        Problem 1: One side is always strided
+            If the reads are coalesced (along rows), the writes go down columns (stride = height), and vice versa.
+            Solution: read a tile with coalesced row reads into shared memory, then write the transposed tile with coalesced row writes.
+        Problem 2: Bank conflicts
+            Reading a COLUMN of a 32×32 float tile: all 32 addresses are 32 floats apart → all in the same bank → 32-way conflict.
+            Solution: pad the tile to 32×33. Then column elements are 33 floats apart → 32 different banks.
+    4. Code
+        constexpr int TDIM = 32, BROWS = 8;        // block = 32×8 threads, each thread moves 4 elements
+        // in: H rows × W columns   →   out: W rows × H columns
+        __global__ void transpose_naive(const float* __restrict__ in, float* __restrict__ out, int W, int H) {
+            int x = blockIdx.x * TDIM + threadIdx.x;
+            int y = blockIdx.y * TDIM + threadIdx.y;
+            for (int j = 0; j < TDIM; j += BROWS)
+                if (x < W && y + j < H) out[x * H + (y + j)] = in[(y + j) * W + x];   // coalesced read, strided write
+        }
+        __global__ void transpose_tiled(const float* __restrict__ in, float* __restrict__ out, int W, int H) {
+            __shared__ float tile[TDIM][TDIM + 1];                 // +1 column of padding → no bank conflicts
+            int x = blockIdx.x * TDIM + threadIdx.x;
+            int y = blockIdx.y * TDIM + threadIdx.y;
+            for (int j = 0; j < TDIM; j += BROWS)
+                if (x < W && y + j < H) tile[threadIdx.y + j][threadIdx.x] = in[(y + j) * W + x];     // coalesced read
+            __syncthreads();
+            x = blockIdx.y * TDIM + threadIdx.x;                    // swap the block coordinates
+            y = blockIdx.x * TDIM + threadIdx.y;
+            for (int j = 0; j < TDIM; j += BROWS)
+                if (x < H && y + j < W) out[(y + j) * H + x] = tile[threadIdx.x][threadIdx.y + j];    // coalesced write
+        }
+        // dim3 block(TDIM, BROWS);  dim3 grid((W + TDIM - 1) / TDIM, (H + TDIM - 1) / TDIM);
+    5. How to Measure
+        Effective bandwidth = 2 · W · H · 4 bytes / time. Compare with a plain copy kernel of the same size (the upper limit).
+        Typical order: naive < tiled without padding < tiled with padding ≈ copy.
+    6. Key Concepts to Remember
+        1. Pure memory movement → measure GB/s.
+        2. Shared-memory tile makes both reads and writes coalesced.
+        3. Padding [32][33] removes the 32-way bank conflict.
+        4. Complexity: Work O(N), Span O(1).
+
+
+12. Segmented Reduction and Segmented Scan 🆕
+    Definition: the same reduction or scan, but restarted at every segment boundary: many small independent problems in one array.
+    Example:  values  [1 2 3 | 4 5 | 6]     offsets = [0 3 5 6]
+              segmented sum             = [6, 9, 6]
+              segmented inclusive scan  = [1 3 6 | 4 9 | 6]
+    How to say it: "Each segment is reduced or scanned on its own, but all segments are processed in parallel."
+    2. Applications
+        - SpMV: every CSR row is a segment.
+        - Per-sample loss in a batch, per-graph pooling in graph neural networks, variable-length sequences.
+        - reduce_by_key (SQL GROUP BY after sorting by key).
+    3. Representations
+        - Offsets array (like CSR rowPtr): segment s = [offsets[s], offsets[s+1]).
+        - Head flags: [1 0 0 1 0 1] → 1 marks the first element of each segment.
+    4. Problems and Solutions
+        Problem: segments with very different lengths (load imbalance), from millions of tiny segments to a few huge ones.
+        Solutions:
+            - Thread per segment: tiny segments (1–8 elements).
+            - Warp per segment: medium segments (code below; the same idea as vector CSR SpMV).
+            - Block per segment: long segments (blockReduceSum).
+            - Flag-based segmented scan: scan pairs (flag, value) with the operator
+                  (f1, v1) ⊕ (f2, v2) = (f1 | f2,  f2 ? v2 : v1 + v2)
+              This operator is associative, so ANY scan algorithm from section 3 works unchanged.
+            - Libraries:
+                  cub::DeviceSegmentedReduce::Sum(d_temp, tempBytes, d_in, d_out, numSegments, d_offsets, d_offsets + 1);
+                  thrust::reduce_by_key(...),  thrust::inclusive_scan_by_key(...)
+    5. Code (warp per segment)
+        __global__ void segmented_sum_warp(const float* __restrict__ in, const int* __restrict__ offsets,
+                                           float* __restrict__ out, int numSeg) {
+            int seg  = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+            int lane = threadIdx.x & 31;
+            if (seg >= numSeg) return;                       // whole warp leaves together
+            float s = 0.0f;
+            for (int i = offsets[seg] + lane; i < offsets[seg + 1]; i += 32) s += in[i];
+            s = warpReduceSum(s);
+            if (lane == 0) out[seg] = s;                     // empty segment → 0 (the identity)
+        }
+    6. Key Concepts to Remember
+        1. Segments = offsets or head flags.
+        2. Choose thread / warp / block per segment from the segment length.
+        3. Segmented scan = ordinary scan with the (flag, value) operator.
+
+
+13. Row-wise Reductions for AI: Softmax and LayerNorm 🆕
+    Definition:
+        softmax(x)_i = exp(x_i − max(x)) / Σ_j exp(x_j − max(x)),  for every row of a [rows × cols] matrix.
+        LayerNorm:  y = (x − mean) / sqrt(var + ε) · γ + β, per row.     RMSNorm: y = x / sqrt(mean(x²) + ε) · γ.
+    How to say it: "A softmax or a norm is a few reductions over a row fused with an element-wise transformation."
+    2. What Problems Do They Solve?
+        Problem 1: Overflow
+            exp(1000) = inf.
+            Solution: subtract the row maximum first (the result is mathematically the same).
+        Problem 2: Too many passes over memory
+            Naive softmax = 3 passes (max, sum, normalize) and often 3 separate kernels.
+            Solution: online softmax: keep a running max m and a running sum d; when the max grows, rescale the sum:
+                      d = d · exp(m_old − m_new) + exp(x − m_new)  → 2 passes (and 1 pass inside FlashAttention).
+        Problem 3: Variance numerics
+            var = E[x²] − E[x]² can lose almost all precision (catastrophic cancellation).
+            Solution: two-pass (mean first, then Σ(x − mean)²) or Welford's online algorithm.
+        Problem 4: Mapping rows to threads
+            Rows of a few hundred to a few thousand elements: one warp per row (short rows) or one block per row (long rows).
+            Very long rows: several blocks per row + a second stage.
+        Problem 5: Kernel launches and memory traffic
+            Solution: kernel fusion: one kernel instead of separate max / exp / sum / divide kernels.
+    3. Code: softmax, one warp per row, online max + sum
+        struct MD { float m; float d; };                 // running max, running sum of exp(x - m)
+        __device__ __forceinline__ MD md_merge(MD a, MD b) {
+            if (a.m == -INFINITY) return b;              // empty states (avoid exp(-inf + inf) = NaN)
+            if (b.m == -INFINITY) return a;
+            float m = fmaxf(a.m, b.m);
+            return { m, a.d * __expf(a.m - m) + b.d * __expf(b.m - m) };
+        }
+        __global__ void softmax_warp_row(const float* __restrict__ x, float* __restrict__ y, int rows, int cols) {
+            int row  = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+            int lane = threadIdx.x & 31;
+            if (row >= rows) return;
+            const float* xr = x + (size_t)row * cols;
+            float*       yr = y + (size_t)row * cols;
+            MD md = { -INFINITY, 0.0f };
+            for (int i = lane; i < cols; i += 32)                         // pass 1: online max + sum
+                md = md_merge(md, MD{ xr[i], 1.0f });
+            for (int off = 16; off > 0; off >>= 1) {                      // combine the 32 lanes
+                MD other = { __shfl_xor_sync(FULL_MASK, md.m, off), __shfl_xor_sync(FULL_MASK, md.d, off) };
+                md = md_merge(md, other);
+            }
+            float inv = 1.0f / md.d;
+            for (int i = lane; i < cols; i += 32)                         // pass 2: normalize
+                yr[i] = __expf(xr[i] - md.m) * inv;
+        }
+        // threads = 256 (8 rows per block), blocks = (rows * 32 + 255) / 256
+    4. Code: LayerNorm, one block per row, two-pass mean / variance
+        __global__ void layernorm_row(const float* __restrict__ x, const float* __restrict__ gamma,
+                                      const float* __restrict__ beta, float* __restrict__ y, int cols, float eps) {
+            const float* xr = x + (size_t)blockIdx.x * cols;
+            float*       yr = y + (size_t)blockIdx.x * cols;
+            float s = 0.0f;
+            for (int i = threadIdx.x; i < cols; i += blockDim.x) s += xr[i];
+            float mean = blockReduceSum(s) / cols;                        // reduction 1
+            float v = 0.0f;
+            for (int i = threadIdx.x; i < cols; i += blockDim.x) { float d = xr[i] - mean; v += d * d; }
+            float rstd = rsqrtf(blockReduceSum(v) / cols + eps);          // reduction 2
+            for (int i = threadIdx.x; i < cols; i += blockDim.x)
+                yr[i] = (xr[i] - mean) * rstd * gamma[i] + beta[i];       // fused transformation
+        }
+        // layernorm_row<<<rows, 256>>>(d_x, d_gamma, d_beta, d_y, cols, 1e-5f);
+        The row is read 3 times, but for typical sizes (4096 floats = 16 KB) the second and third reads hit L1/L2.
+    5. Connection to FlashAttention
+        Attention = softmax(Q·Kᵀ / √d) · V. FlashAttention tiles Q, K and V in shared memory and uses the online-softmax
+        rescaling (m, d) so the N×N score matrix is never written to global memory. It combines tiled GEMM (section 9),
+        online softmax (this section) and kernel fusion.
+    6. Key Concepts to Remember
+        1. Subtract the max before exp.
+        2. Online softmax: running (max, sum) with rescaling, mergeable between threads.
+        3. Two-pass or Welford variance, never E[x²] − E[x]² for large values.
+        4. Warp per row for short rows, block per row for long rows.
+        5. Fuse everything into one kernel.
+
+
+14. Collective Communication: All-Reduce 🆕  (bridge to distributed training)
+    Definition: every GPU holds a vector; after All-Reduce every GPU holds the element-wise sum of all the vectors.
+                In data-parallel training this is how the gradients of all GPUs are combined.
+    How to say it: "All-Reduce is a reduction across GPUs whose result is delivered back to every GPU."
+    2. Ring All-Reduce (P GPUs, vector of N values split into P chunks)
+        Phase 1 – reduce-scatter (P−1 steps): each GPU sends one chunk to its right neighbour and adds the chunk it receives
+                  from its left neighbour. Afterwards each GPU owns one fully summed chunk.
+        Phase 2 – all-gather (P−1 steps): the finished chunks travel around the ring until every GPU has all of them.
+        Each GPU sends 2·(P−1)/P · N values → almost independent of P: bandwidth-optimal.
+        Tree All-Reduce: O(log P) steps → lower latency, better for small messages. NCCL chooses ring or tree automatically.
+    3. Code (one process, several GPUs)
+        #include <nccl.h>                                 // link with -lnccl
+        const int nDev = 4;
+        int devs[nDev] = {0, 1, 2, 3};
+        ncclComm_t comms[nDev];
+        ncclCommInitAll(comms, nDev, devs);
+        // d_buf[i] and streams[i] were created on device i
+        ncclGroupStart();
+        for (int i = 0; i < nDev; i++) {
+            cudaSetDevice(i);
+            ncclAllReduce(d_buf[i], d_buf[i], count, ncclFloat, ncclSum, comms[i], streams[i]);   // in place
+        }
+        ncclGroupEnd();
+        for (int i = 0; i < nDev; i++) { cudaSetDevice(i); cudaStreamSynchronize(streams[i]); }
+        for (int i = 0; i < nDev; i++) ncclCommDestroy(comms[i]);
+        Multi-node: one process per GPU with MPI; rank 0 creates an ncclUniqueId, broadcasts it, then ncclCommInitRank.
+    4. Other Collectives
+        Broadcast, Reduce, AllGather, ReduceScatter (used by ZeRO / FSDP), AllToAll (Mixture of Experts),
+        Send/Recv (pipeline parallelism).
+    5. Key Concepts to Remember
+        1. All-Reduce = Reduce-Scatter + All-Gather.
+        2. Ring: bandwidth-optimal; tree: latency-optimal.
+        3. Overlap communication with computation (gradients of later layers while earlier layers compute).
+        4. Link bandwidth decides the speed: NVLink >> PCIe >> network.
+
+
+15. Summary Tables 🆕
+    15.1 Work and Span
+        Algorithm                        Work                Span
+        Map (Transformation)             O(N)                O(1)
+        Reduction (tree)                 O(N)                O(log N)
+        Scan: Hillis-Steele              O(N log N)          O(log N)
+        Scan: Blelloch                   O(N)                O(log N)   (2·log N steps)
+        Stencil (radius R, one step)     O(N·R)              O(1)
+        Histogram (atomics)              O(N)                O(1) … O(N) under full contention on one bin
+        Gather / Scatter                 O(N)                O(1)
+        Compaction                       O(N)                O(log N)
+        Odd-even transposition sort      O(N²)               O(N)
+        Bitonic sort                     O(N log² N)         O(log² N)
+        Radix sort (b-bit keys, r bits)  O(N·b/r)            O((b/r)·log N)
+        Merge (merge path)               O(N)                O(log N)
+        Matrix multiplication            O(M·N·K)            O(log K)
+        Transpose                        O(N)                O(1)
+        SpMV (CSR)                       O(nnz)              O(log max_row_length)
+        BFS (level-synchronous)          O(V + E)            O(D·log V),  D = diameter
+    15.2 How the Patterns Build on Each Other
+        Scan → Compaction, Radix sort, CSR construction, BFS frontier, segmented operations, load-balanced expansion
+        Histogram + Scan + Scatter → Radix sort
+        Reduction → Dot product, norms, Softmax, LayerNorm, PageRank convergence, All-Reduce
+        Stencil + tiling → Convolution, image processing, PDE solvers
+        Tiling + registers → GEMM → Tensor Cores → Attention / FlashAttention
+        Gather → Embeddings, SpMV, neighbour access in graphs
+        Sort → Grouping, deduplication, reduce_by_key, MoE token routing
+    15.3 Library Baselines (compare your kernels with these)
+        Need                         Library
+        Reduce / Scan / Select       cub::DeviceReduce, cub::DeviceScan, cub::DeviceSelect, Thrust
+        Histogram                    cub::DeviceHistogram
+        Sort                         cub::DeviceRadixSort, cub::DeviceMergeSort, thrust::sort
+        Segmented operations         cub::DeviceSegmentedReduce, thrust::reduce_by_key
+        Dense linear algebra         cuBLAS, cuBLASLt, CUTLASS
+        Sparse linear algebra        cuSPARSE
+        FFT                          cuFFT
+        Random numbers               cuRAND
+        Deep learning primitives     cuDNN
+        Graph analytics              cuGraph
+        Multi-GPU collectives        NCCL
+    15.4 Practice Plan (write each one yourself, then compare with the library)
+        1. Transformation: scalar, grid-stride, float4. Measure GB/s against peak.
+        2. Reduction: the 7 classic steps, then hybrid + grid-stride, then single pass. Compare with CUB.
+        3. Scan: Hillis-Steele → Blelloch (with padding) → warp / block scan → 3-kernel device scan. Compare with CUB.
+        4. Compaction: scan-based, then ballot-based. Histogram: shared + warp aggregation; test uniform AND skewed inputs.
+        5. Transpose: naive → tiled → padded. Compare with a copy kernel.
+        6. Stencil: 1D and 2D tiled; heat equation with ping-pong buffers.
+        7. Sorting: bitonic, block radix sort, merge path. Compare with CUB DeviceRadixSort.
+        8. GEMM: naive → tiled → register tiling → WMMA. Compare with cuBLAS.
+        9. SpMV scalar vs vector on a power-law matrix; BFS on a real graph.
+        10. Softmax and LayerNorm fused kernels.
+        For every kernel: a CPU reference test, compute-sanitizer, Nsight Compute, and % of peak (bandwidth or FLOPs).

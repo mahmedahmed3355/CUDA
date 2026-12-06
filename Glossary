@@ -1,0 +1,64 @@
+1- Alias Analysis is a compiler technique used to determine whether two or more pointers can reference the same memory location.
+
+2-
+__restrict__ tells the compiler that the relevant accessed memory regions through these pointers do not overlap.
+
+This provides stronger information for optimization.
+
+Potential benefits:
+- Better alias analysis.
+- More freedom to reorder independent memory operations.
+- Better opportunities for load/store optimization.
+- Potentially fewer unnecessary memory reloads.
+Important limitation:
+
+__restrict__ is a programmer contract, not a runtime check. If the pointers overlap in a way that violates the contract, the program has undefined behavior.
+const means the kernel cannot modify the input through this pointer.
+
+3. Register Pressure
+Definition: Register Pressure describes the demand for registers by the threads executing on an SM.
+
+Registers are extremely fast storage locations used by GPU threads for:
+- Variables.
+- Intermediate calculations.
+- Memory addresses.
+- Loop indices.
+- Temporary values.
+- Computation results.
+Each SM has a limited register file.
+
+Potential effects of high Register Pressure:
+- Fewer resident blocks per SM.
+- Lower occupancy.
+- Less flexibility for latency hiding.
+- Possible register spilling.
+- Potential performance degradation.
+
+4-Register Spilling
+Definition: Register Spilling happens when the compiler cannot keep all required values in registers under the applicable resource constraints and moves some values 
+            to memory-backed storage.
+
+In CUDA, spilled registers are typically backed by Local Memory.
+Despite its name, Local Memory is generally located in device memory and is backed by the GPU memory hierarchy. It is not the same as on-chip registers or Shared Memory.
+
+Why is spilling expensive?
+Registers are on-chip and extremely fast.
+
+Spilled values may require additional memory instructions and access through the memory hierarchy.
+
+This can introduce:
+- Extra load instructions.
+- Extra store instructions.
+- Additional memory traffic.
+- Increased latency.
+- Reduced performance.
+How can we reduce Register Spilling?
+- Reduce the number of simultaneously live variables.
+- Avoid excessive manual loop unrolling.
+- Reduce unnecessary intermediate values.
+- Tune vectorization width.
+- Review compiler register usage.
+- Profile the generated machine code.
+Important: Register Pressure and Register Spilling are related, but they are not the same thing.
+
+ و GELU / Sigmoid و SAXPY و RGB و FP32 → INT8 Quantization

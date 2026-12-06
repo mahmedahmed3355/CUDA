@@ -1,0 +1,1228 @@
+CUDA PARALLEL COMPUTING — MASTER ROADMAP
+All patterns and their algorithms, each with a short description.
+Every topic follows the same template: Fundamentals → Sequential Reference → Parallel Algorithms →
+Optimization → Common Errors & Testing → Benchmark → Applications, then 'Depends on / Used by'.
+
+OVERVIEW  (line numbers of this file)
+│
+├── PHASE 0 — FOUNDATIONS                                         line 58
+│   ├── 0.1 GPU Hardware & Execution Model                        line 63
+│   ├── 0.2 Memory Hierarchy                                      line 103
+│   ├── 0.3 Host Memory & Data Transfers                          line 143
+│   ├── 0.4 Synchronization & Cooperation                         line 174
+│   └── 0.5 Tooling Basics                                        line 219
+├── PHASE 1 — CORE PARALLEL PATTERNS                              line 251
+│   ── Track A — Data Movement & Aggregation
+│   ├── 1. Map / Element-wise                                     line 259
+│   ├── 2. Gather                                                 line 310
+│   ├── 3. Scatter                                                line 344
+│   ├── 4. Reduction                                              line 379
+│   ├── 5. Prefix Sum / Scan                                      line 436
+│   ├── 6. Segmented Reduction / Segmented Scan                   line 491
+│   ├── 7. Histogram                                              line 524
+│   ├── 8. Compaction / Filtering                                 line 562
+│   ├── 9. Partition                                              line 597
+│   ├── 10. Sorting                                               line 628
+│   ── Track B — Tiling & Data Reuse
+│   ├── 11. Stencil / Convolution                                 line 686
+│   ├── 12. Matrix Transpose                                      line 728
+│   ├── 13. Matrix Multiplication (GEMM)                          line 759
+│   ── Track C — Irregular Computation
+│   ├── 14. Sparse Computation                                    line 806
+│   └── 15. Graph Computation                                     line 849
+├── PHASE 2 — AI KERNELS                                          line 897
+│   ├── 16. Softmax                                               line 902
+│   ├── 17. LayerNorm / RMSNorm                                   line 930
+│   ├── 18. Tensor Cores & Mixed Precision                        line 955
+│   ├── 19. Attention & FlashAttention                            line 979
+│   └── 20. Kernel Fusion & Quantization                          line 1006
+├── PHASE 3 — SYSTEM-LEVEL CUDA                                   line 1028
+│   ├── 21. Streams, Events & Overlap                             line 1033
+│   ├── 22. CUDA Graphs                                           line 1055
+│   ├── 23. Multithreading, MPS & MIG                             line 1077
+│   ├── 24. Multi-GPU in One Node                                 line 1093
+│   └── 25. Libraries                                             line 1108
+├── PHASE 4 — DISTRIBUTED GPU COMPUTING                           line 1127
+│   ├── 26. Collectives & NCCL                                    line 1132
+│   ├── 27. MPI + CUDA & GPUDirect                                line 1156
+│   └── 28. Parallelism Strategies                                line 1167
+└── PHASE 5 — ADVANCED PERFORMANCE ENGINEERING                    line 1183
+    ├── 29. Roofline & Analysis-Driven Optimization               line 1188
+    ├── 30. Nsight Deep Dive                                      line 1198
+    ├── 31. Modern Architecture Features                          line 1209
+    └── 32. Kernel Languages & Low-Level Reading                  line 1220
+
+
+
+════════════════════════════════════════════════════════════════════════════════════════════════════
+PHASE 0 — FOUNDATIONS
+What you must know before any parallel pattern
+════════════════════════════════════════════════════════════════════════════════════════════════════
+
+
+0.1 GPU Hardware & Execution Model                 — How the GPU runs your code
+│
+├── 1. Architecture                                — The physical building blocks
+│   ├── Streaming Multiprocessor (SM)              — The core unit that runs blocks
+│   ├── CUDA Cores / FP32 / INT32 Units            — Scalar arithmetic units inside an SM
+│   ├── Tensor Cores                               — Matrix-multiply units for low precision math
+│   ├── Warp Schedulers                            — Pick a ready warp to issue each cycle
+│   ├── Register File                              — Fast per-thread storage, shared by all warps on the SM
+│   ├── L1 / Shared Memory                         — On-chip memory, split between cache and shared
+│   ├── L2 Cache                                   — Device-wide cache in front of DRAM
+│   └── Copy Engines                               — DMA units that move data host <-> device
+├── 2. Programming Model                           — How work is described
+│   ├── Host vs Device                             — CPU code launches work on the GPU
+│   ├── Kernel                                     — A function that runs on many GPU threads
+│   ├── Thread / Block / Grid                      — The three levels of the thread hierarchy
+│   ├── threadIdx / blockIdx / blockDim / gridDim  — Built-in index variables
+│   ├── Global Index Calculation                   — blockIdx.x * blockDim.x + threadIdx.x
+│   ├── 1D / 2D / 3D Indexing                      — Map threads onto arrays, images, volumes
+│   ├── Launch Configuration                       — <<<grid, block, sharedBytes, stream>>>
+│   └── Function Qualifiers                        — __global__, __device__, __host__
+├── 3. Execution Model                             — What happens after launch
+│   ├── Block Scheduling                           — Blocks go to SMs in any order, independently
+│   ├── Warps (32 Threads)                         — The real unit of execution
+│   ├── SIMT                                       — One instruction, many threads
+│   ├── Warp Divergence                            — Branches inside a warp run one after another
+│   ├── Independent Thread Scheduling              — Volta+: each thread has its own PC
+│   ├── Latency Hiding                             — Switch to another warp while one waits
+│   ├── Occupancy                                  — Active warps / maximum warps per SM
+│   ├── Resource Limits                            — Registers, shared memory, threads per SM
+│   └── Compute Capability                         — Feature level of an architecture (sm_XX)
+└── 4. Compilation                                 — From .cu to GPU instructions
+    ├── nvcc                                       — The CUDA compiler driver
+    ├── PTX                                        — Virtual ISA, portable between GPUs
+    ├── SASS                                       — Real machine code for one architecture
+    ├── -arch / -code / Fat Binaries               — Which GPUs the binary supports
+    └── -lineinfo / -G                             — Source mapping for profilers / debuggers
+
+    Depends on: C/C++, computer architecture basics
+    Used by: everything
+
+0.2 Memory Hierarchy                                — Where data lives and how fast it moves
+│
+├── 1. Memory Spaces                                — Scope, lifetime and speed
+│   ├── Registers                                   — Per thread, fastest
+│   ├── Local Memory                                — Per thread, in DRAM: spills and large arrays
+│   ├── Shared Memory                               — Per block, on-chip, programmer-managed
+│   ├── Global Memory                               — Per device, large, high latency
+│   ├── Constant Memory                             — Read-only, broadcast when all threads read one address
+│   └── Texture / Surface Memory                    — Read-only path with 2D locality and filtering
+├── 2. Global Memory Access                         — Using DRAM bandwidth well
+│   ├── Coalescing                                  — Contiguous warp addresses = few transactions
+│   ├── Sectors (32 B) and Lines (128 B)            — The granularity of memory traffic
+│   ├── Alignment                                   — Misaligned access wastes transactions
+│   ├── Strided / Random Access                     — Patterns that waste bandwidth
+│   ├── AoS vs SoA                                  — Struct layout decides coalescing
+│   ├── Vectorized Loads (float4)                   — 16-byte loads, fewer instructions
+│   └── Read-Only Path (__ldg, const __restrict__)  — Cache scattered reads
+├── 3. Shared Memory                                — The programmer-managed cache
+│   ├── Static vs Dynamic (extern)                  — Size at compile time or launch time
+│   ├── Tiling                                      — Load once, reuse many times
+│   ├── Banks (32 x 4 B)                            — Parallel shared-memory lanes
+│   ├── Bank Conflicts                              — Threads hitting one bank are serialized
+│   ├── Broadcast                                   — Same address read by many threads is free
+│   └── Padding ([32][33])                          — Shift columns to different banks
+├── 4. Registers                                    — Per-thread storage
+│   ├── Register Count (-Xptxas -v)                 — See how many registers a kernel uses
+│   ├── __launch_bounds__ / -maxrregcount           — Limit registers per thread
+│   └── Register Spilling                           — Overflow to slow local memory
+├── 5. Caches                                       — Automatic reuse
+│   ├── L1 Cache                                    — Per-SM cache, shares space with shared memory
+│   ├── L2 Cache                                    — Device-wide, all SMs share it
+│   └── L2 Persistence (Access Policy Window)       — Keep hot data in L2 (Ampere+)
+└── 6. Measuring                                    — Know your limits
+    ├── Peak Bandwidth                              — From memory clock and bus width
+    ├── Effective Bandwidth                         — Bytes moved / time
+    └── Arithmetic Intensity                        — FLOPs per byte moved
+
+    Depends on: 0.1
+    Used by: every pattern (Phase 1 onward)
+
+0.3 Host Memory & Data Transfers           — Moving data between CPU and GPU
+│
+├── 1. Host Memory                         — CPU-side buffers
+│   ├── Pageable Memory                    — Normal malloc memory, can be paged out
+│   ├── Pinned (Page-Locked) Memory        — Required for real async DMA
+│   ├── cudaMallocHost / cudaHostRegister  — Allocate or pin host memory
+│   └── Zero-Copy (Mapped) Memory          — GPU reads host memory over PCIe
+├── 2. Virtual Memory                      — Address translation
+│   ├── Pages / Page Tables / TLB          — Virtual-to-physical mapping
+│   ├── Huge Pages                         — Fewer TLB misses for large buffers
+│   ├── UVA                                — One address space for host and all GPUs
+│   └── GMMU                               — The GPU's memory management unit
+├── 3. Transfers                           — Copy paths
+│   ├── cudaMemcpy                         — Synchronous copy
+│   ├── cudaMemcpyAsync                    — Asynchronous copy in a stream
+│   ├── PCIe vs NVLink                     — Link bandwidth decides transfer time
+│   └── Staging Buffers                    — Driver copies pageable data through pinned memory
+├── 4. Unified Memory                      — One pointer for CPU and GPU
+│   ├── cudaMallocManaged                  — Allocate managed memory
+│   ├── Page Faults & Migration            — Data moves on first touch
+│   ├── Oversubscription                   — Use more memory than the GPU has
+│   ├── cudaMemPrefetchAsync               — Move data before it is needed
+│   ├── cudaMemAdvise                      — Hints: read-mostly, preferred location, accessed-by
+│   └── HMM / ATS                          — GPU access to normal system memory
+└── 5. Allocation                          — Advanced allocators
+    ├── cudaMallocAsync / Memory Pools     — Stream-ordered allocation
+    └── Virtual Memory Management API      — Reserve and map memory manually
+
+    Depends on: 0.1, OS virtual memory
+    Used by: 21 Streams, 24 Multi-GPU
+
+0.4 Synchronization & Cooperation            — Making threads work together safely
+│
+├── 1. Hazards                               — What goes wrong without rules
+│   ├── Race Condition                       — Result depends on thread timing
+│   ├── Read-After-Write / Write-After-Read  — Ordering hazards between threads
+│   └── Lost Update                          — Two read-modify-writes overwrite each other
+├── 2. Barriers                              — Waiting for each other
+│   ├── __syncthreads()                      — Block-wide barrier
+│   ├── Barriers in Divergent Code           — Never inside a branch not all threads take
+│   ├── __syncwarp()                         — Warp-level barrier
+│   └── No Grid Barrier in a Normal Kernel   — Blocks cannot wait for each other
+├── 3. Atomics                               — Indivisible read-modify-write
+│   ├── atomicAdd / Sub / Min / Max          — Arithmetic atomics
+│   ├── atomicExch / atomicCAS               — Exchange and compare-and-swap
+│   ├── atomicInc / atomicDec                — Wrap-around counters
+│   ├── Return Value = Old Value             — Used to reserve unique slots
+│   ├── CAS Loop                             — Build any atomic operation (e.g. float max)
+│   ├── Scope (_block, _system)              — Who must see the update
+│   ├── Shared vs Global Atomics             — Shared atomics are much faster
+│   ├── Contention                           — Many threads on one address serialize
+│   └── Float Atomics Nondeterminism         — Order changes the last bits
+├── 4. Warp Primitives                       — Register-level cooperation
+│   ├── __shfl_sync / up / down / xor        — Exchange registers between lanes
+│   ├── __ballot_sync                        — One bit per lane for a predicate
+│   ├── __any_sync / __all_sync              — Warp vote
+│   ├── __popc / __ffs                       — Count bits / find first set bit
+│   ├── __match_any_sync                     — Lanes with the same value (cc 7.0+)
+│   ├── __reduce_add_sync                    — Hardware warp reduction for ints (cc 8.0+)
+│   └── Active Masks                         — Which lanes take part
+├── 5. Memory Model                          — Visibility and ordering
+│   ├── Visibility vs Ordering               — When other threads see a write
+│   ├── __threadfence / _block / _system     — Order writes before later ones
+│   ├── volatile                             — Forces memory reads, not a full solution
+│   └── cuda::atomic / atomic_ref            — C++ atomics with memory orders
+└── 6. Cooperative Groups                    — Named groups of threads
+    ├── thread_block                         — The whole block as a group
+    ├── tiled_partition<N>                   — Warp or sub-warp tiles
+    ├── coalesced_threads()                  — The currently active lanes
+    ├── cg::reduce                           — Group-wide reduction
+    ├── grid_group::sync()                   — Grid-wide barrier (cooperative launch)
+    └── Thread Block Clusters                — Hopper+: blocks sharing shared memory
+
+    Depends on: 0.1, 0.2
+    Used by: Reduction, Scan, Histogram, Compaction, Graph
+
+0.5 Tooling Basics                  — Use from your first kernel
+│
+├── 1. Error Handling               — Catch failures early
+│   ├── CUDA_CHECK Macro            — Check every API call
+│   ├── cudaGetLastError            — Check launch errors
+│   ├── Sticky Errors               — Some errors kill the context
+│   └── CUDA_LAUNCH_BLOCKING=1      — Find which launch failed
+├── 2. Correctness Tools            — Find bugs automatically
+│   ├── compute-sanitizer memcheck  — Out-of-bounds and misaligned accesses
+│   ├── racecheck                   — Shared-memory races
+│   ├── initcheck                   — Uninitialized global memory reads
+│   ├── synccheck                   — Illegal barrier usage
+│   ├── cuda-gdb                    — Step through kernels
+│   └── printf in Kernels           — Quick inspection
+├── 3. Timing                       — Measure correctly
+│   ├── CUDA Events                 — GPU-side timing
+│   ├── Warm-Up Runs                — Skip first-launch overhead
+│   └── Repeat and Average          — Stable numbers
+├── 4. Profiling Basics             — First look at performance
+│   ├── Nsight Systems              — Timeline of the whole application
+│   ├── Nsight Compute              — Deep analysis of one kernel
+│   └── NVTX                        — Name your code ranges
+└── 5. Testing                      — Trust your results
+    ├── CPU Reference               — Known-correct implementation
+    ├── Tolerances                  — Absolute and relative error for floats
+    └── Edge Sizes                  — 0, 1, 31, 32, 33, non-multiples of block size
+
+    Depends on: 0.1
+    Used by: every topic
+
+
+════════════════════════════════════════════════════════════════════════════════════════════════════
+PHASE 1 — CORE PARALLEL PATTERNS
+The building blocks of every GPU algorithm
+════════════════════════════════════════════════════════════════════════════════════════════════════
+
+
+──────── Track A — Data Movement & Aggregation — Moving, combining and selecting data ────────
+
+
+1. Map / Element-wise                       — Same independent operation on every element
+│
+├── 1. Fundamentals                         — The idea
+│   ├── Independent Element Computation     — Output i depends only on input i
+│   ├── Data Parallelism                    — Same operation, different data
+│   ├── Embarrassingly Parallel             — No communication between threads
+│   ├── Arithmetic Intensity                — Usually low, so memory-bound
+│   ├── Memory-Bound vs Compute-Bound       — Which limit is hit first
+│   └── Work O(N), Span O(1)                — Fully parallel
+├── 2. Sequential Reference                 — CPU baseline
+│   ├── Loop-Based Implementation           — for i: out[i] = f(in[i])
+│   └── Correctness Reference               — Ground truth for testing
+├── 3. Parallel Strategies                  — Ways to assign work
+│   ├── A. One Thread per Element           — Simplest mapping, good baseline
+│   ├── B. Grid-Stride Loop                 — Fixed grid covers any N
+│   ├── C. Multiple Elements per Thread     — More independent work per thread (ILP)
+│   └── D. Vectorized Mapping               — float4 / half2 loads and math
+├── 4. CUDA Implementation                  — Writing the kernel
+│   ├── Thread Indexing                     — Global index from block and thread ids
+│   ├── Block and Grid Configuration        — Block 128-512, enough blocks to fill SMs
+│   ├── Bounds Checking                     — if (i < N) for the last block
+│   ├── const __restrict__                  — No aliasing, read-only cache path
+│   └── Grid Size from Occupancy API        — cudaOccupancyMaxActiveBlocksPerMultiprocessor
+├── 5. Optimization                         — Reaching peak bandwidth
+│   ├── Coalesced Access                    — Neighbouring threads, neighbouring addresses
+│   ├── Vectorization                       — 16-byte loads and stores
+│   ├── Mixed Precision (half2, bfloat162)  — Two values per instruction
+│   ├── Thread Coarsening                   — Fewer threads, more work each
+│   ├── Kernel Fusion                       — Combine element-wise ops, skip temporaries
+│   ├── Instruction-Level Parallelism       — Independent loads in flight
+│   └── Launch Overhead Reduction           — Fuse or use CUDA Graphs
+├── 6. Common Errors & Testing              — What breaks
+│   ├── Out-of-Bounds Access                — Missing bounds check
+│   ├── Tail Handling                       — N not a multiple of 4 with float4
+│   ├── Alignment Issues                    — Offset pointers break vector loads
+│   ├── Pointer Aliasing                    — In and out overlap with __restrict__
+│   └── Integer Overflow                    — int index for N > 2^31
+├── 7. Benchmark                            — Know when you are done
+│   ├── Achieved Bandwidth vs Peak          — Target 80-90% of peak
+│   ├── Compare with Copy Kernel            — The upper bound for a map
+│   └── Compare with thrust::transform      — Library baseline
+└── 8. Applications                         — Where it appears
+    ├── Vector Arithmetic                   — add, scale, saxpy
+    ├── Activation Functions                — ReLU, GELU, sigmoid
+    ├── Image Processing                    — RGB to grayscale, brightness
+    ├── Type Conversion / Quantization      — FP32 -> FP16 / INT8
+    └── Fused NN Operations                 — bias + activation + dropout
+
+    Depends on: 0.1, 0.2
+    Used by: every other pattern
+
+2. Gather                                  — Indexed read: out[i] = in[idx[i]]
+│
+├── 1. Fundamentals                        — The idea
+│   ├── Indirect Read                      — Read position comes from an index array
+│   ├── Output-to-Input Mapping            — Each output knows where to read
+│   ├── Duplicates Are Legal               — Many outputs may read one input
+│   ├── Irregular Access                   — Reads may be scattered in memory
+│   └── Coalesced Writes, Scattered Reads  — The typical access pattern
+├── 2. Sequential Reference                — for i: out[i] = in[idx[i]]
+├── 3. Parallel Algorithms                 — Ways to gather
+│   ├── A. Direct Gather                   — One thread per output
+│   ├── B. Read-Only Cache Gather          — const __restrict__ / __ldg for scattered reads
+│   ├── C. Sorted-Index Gather             — Sort indices for locality, then inverse permute
+│   ├── D. Tiled Gather                    — Shared staging, only if indices fall in a small range
+│   └── E. Sparse Gather                   — x[col[j]] in SpMV
+├── 4. Optimization                        — Faster gathers
+│   ├── Index Locality                     — Nearby indices share cache lines
+│   ├── Data Reordering                    — Renumber data to improve locality
+│   ├── Vectorized Loads                   — Gather 16-byte records
+│   └── Latency Hiding                     — Many loads in flight per thread
+├── 5. Common Errors & Testing             — What breaks
+│   ├── Invalid Indices                    — Index outside the input array
+│   ├── Size Mismatch                      — Index array and output sizes differ
+│   └── Test Index Patterns                — Sequential, sorted, random
+├── 6. Benchmark                           — Copy kernel with sequential vs random indices
+└── 7. Applications                        — Where it appears
+    ├── Embedding Lookup                   — Rows of a table by token id
+    ├── Permutation / Reordering           — Apply a computed order
+    ├── Sparse Computation                 — Read x at column indices
+    └── Graph Neighbor Access              — Read neighbour values
+
+    Depends on: 1 Map, 0.2
+    Used by: 10 Sorting, 14 Sparse, 15 Graph, Embeddings
+
+3. Scatter                                   — Indexed write: out[idx[i]] = in[i]
+│
+├── 1. Fundamentals                          — The idea
+│   ├── Unique vs Duplicate Destinations     — Permutation (safe) vs conflicts (unsafe)
+│   ├── Indirect Write                       — Write position comes from an index array
+│   ├── Write Conflicts                      — Two threads write one location
+│   ├── Conflict Semantics                   — Sum, min, max, or pick one?
+│   └── Memory Ordering                      — Order of writes is not defined
+├── 2. Sequential Reference                  — Assignment vs accumulation semantics
+├── 3. Parallel Algorithms                   — Ways to scatter
+│   ├── A. Direct Scatter                    — Unique destinations, plain stores
+│   ├── B. Atomic Scatter                    — atomicAdd / Min / Max / CAS for duplicates
+│   ├── C. Privatized Scatter                — Private buffers, merge later
+│   ├── D. Sort + Reduce-by-Key              — Group equal destinations, no atomics
+│   ├── E. Scatter -> Gather Transformation  — Each output pulls its inputs, no conflicts
+│   └── F. Warp-Aggregated Scatter           — Combine equal destinations in a warp first
+├── 4. Optimization                          — Faster scatters
+│   ├── Atomic Contention Reduction          — Aggregate before the atomic
+│   ├── Destination Reordering               — Sort by destination for locality
+│   └── Coalesced Writes                     — Group writes to nearby addresses
+├── 5. Common Errors & Testing               — What breaks
+│   ├── Write Races                          — Duplicates without atomics
+│   ├── Uninitialized Output                 — Accumulating into garbage
+│   ├── Out-of-Bounds Destinations           — Validate indices
+│   └── Nondeterministic Results             — Float atomics change order
+├── 6. Benchmark                             — Unique vs highly duplicated destinations
+└── 7. Applications                          — Where it appears
+    ├── Histogram                            — Scatter-add into bins
+    ├── Gradient Accumulation                — Embedding backward pass
+    ├── Particle Binning                     — Particles into grid cells
+    └── Sparse Assembly                      — Build sparse matrices
+
+    Depends on: 1 Map, 0.4 Atomics
+    Used by: 7 Histogram, 8 Compaction, 9 Partition, 10 Sorting
+
+4. Reduction                                     — Combine N values into one with an associative operator
+│
+├── 1. Fundamentals                              — The idea
+│   ├── Associative Operator                     — (a+b)+c = a+(b+c) allows any grouping
+│   ├── Commutativity                            — Needed only if order may change
+│   ├── Identity Element                         — 0 for sum, 1 for product, -inf for max
+│   ├── Floating-Point Non-Associativity         — Different order, different last bits
+│   ├── Determinism                              — Fixed order gives reproducible results
+│   ├── Compensated Summation (Kahan)            — Recover lost low bits
+│   └── Work O(N), Span O(log N)                 — Tree of depth log N
+├── 2. Sequential Reference                      — acc = identity; for i: acc = acc op x[i]
+├── 3. Parallel Algorithms                       — From naive to optimal
+│   ├── A. Naive Shared Output                   — Shows the race condition
+│   ├── B. Atomic Reduction                      — Correct but heavy contention
+│   ├── C. Tree Reduction (Shared Memory)        — Halve active threads each step
+│   │   ├── Interleaved Addressing               — Causes warp divergence
+│   │   ├── Strided Index                        — Fixes divergence, causes bank conflicts
+│   │   └── Sequential Addressing                — Fixes both
+│   ├── D. Warp Reduction                        — Shuffles, no shared memory
+│   │   ├── __shfl_down_sync                     — Result ends in lane 0
+│   │   ├── __shfl_xor_sync                      — Butterfly, every lane gets the result
+│   │   └── __reduce_add_sync / cg::reduce       — Hardware and library helpers
+│   ├── E. Block Reduction                       — Warp reduce, then reduce warp results
+│   ├── F. Hierarchical / Multi-Stage            — Block partials, then a second kernel
+│   ├── G. Atomic Final Reduction                — One atomic per block instead of stage 2
+│   └── H. Advanced                              — Beyond the basics
+│       ├── Last-Block (Single-Pass) Reduction   — threadfence + counter, one launch
+│       ├── Cooperative Groups Grid Sync         — Two phases in one kernel
+│       ├── Segmented Reduction / Reduce-by-Key  — Many reductions at once (see 6)
+│       └── Multi-Value Reduction                — argmax pairs, Welford mean + variance
+├── 4. Optimization                              — The classic steps (Mark Harris)
+│   ├── First Add During Load                    — Each thread adds two values while loading
+│   ├── Grid-Stride Accumulation                 — Many elements per thread in registers
+│   ├── Unroll the Last Warp                     — No barriers when one warp is left
+│   ├── Complete Unrolling (Templates)           — Block size known at compile time
+│   ├── Vectorized Loads                         — float4 input
+│   └── Warp Aggregation of Atomics              — One atomic per warp
+├── 5. Common Errors & Testing                   — What breaks
+│   ├── Wrong Identity                           — Padding changes the result
+│   ├── Missing __syncthreads                    — Reads before writes finish
+│   ├── Incorrect Warp Mask                      — Lanes missing from shuffles
+│   ├── Non-Power-of-Two Sizes                   — Tree assumes 2^k
+│   ├── Float Tolerance                          — Compare with relative error
+│   └── Overflow                                 — int sums of large arrays
+├── 6. Benchmark                                 — GB/s vs peak, vs cub::DeviceReduce
+└── 7. Applications                              — Where it appears
+    ├── Sum / Min / Max / Mean                   — Basic statistics
+    ├── Dot Product / Norms                      — Linear algebra
+    ├── Softmax / LayerNorm                      — Row-wise reductions in AI
+    ├── Loss Computation                         — Training
+    ├── Convergence Checks                       — Residual norm in solvers
+    ├── argmax / Top-1                           — Classification output
+    └── All-Reduce                               — Gradient sum across GPUs
+
+    Depends on: 0.2 Shared Memory, 0.4 Barriers + Warp Primitives
+    Used by: 5 Scan, 6 Segmented, 16 Softmax, 17 LayerNorm, 26 All-Reduce
+
+5. Prefix Sum / Scan                              — Each output = combination of all inputs before it
+│
+├── 1. Fundamentals                               — The idea
+│   ├── Inclusive Scan                            — Includes the current element
+│   ├── Exclusive Scan                            — Excludes it, starts with the identity
+│   ├── Inclusive <-> Exclusive Conversion        — Shift by one / subtract own value
+│   ├── Associative Operators                     — +, max, min, AND, matrix products
+│   ├── Non-Commutative Operators                 — Order must be kept
+│   ├── Identity Value                            — First output of an exclusive scan
+│   └── Work vs Span                              — Work efficiency matters
+├── 2. Sequential Reference                       — out[i] = out[i-1] op in[i-1], O(N) work
+├── 3. Parallel Algorithms                        — From simple to production
+│   ├── A. Kogge-Stone (= Hillis-Steele)          — Iterative doubling
+│   │   ├── Distance 1, 2, 4, 8...                — Add the value at distance d
+│   │   ├── O(N log N) Work, O(log N) Span        — Few steps, extra work
+│   │   └── Ping-Pong Buffers                     — Avoid read/write race between steps
+│   ├── B. Brent-Kung / Blelloch                  — Work-efficient tree
+│   │   ├── Up-Sweep (Reduce)                     — Partial sums up the tree
+│   │   ├── Root = Identity                       — Blelloch: gives an exclusive scan
+│   │   ├── Down-Sweep (Distribute)               — Left <- parent, right <- parent + old left
+│   │   ├── O(N) Work, 2 log N Steps              — Same work as the CPU
+│   │   ├── Bank Conflicts -> Padding             — One pad slot every 32 elements
+│   │   └── Non-Power-of-Two -> Identity Padding  — Fill up to 2^k
+│   ├── C. Warp Scan                              — __shfl_up_sync, lane >= offset
+│   ├── D. Block Scan                             — Warp scans + scan of warp totals
+│   ├── E. Device-Wide Scan                       — Many blocks
+│   │   ├── Scan-then-Propagate                   — Block scan, scan block sums, add offsets
+│   │   ├── Reduce-then-Scan                      — Reduce blocks first, less traffic
+│   │   └── Recursive Block-Sum Scan              — For very large N
+│   └── F. Advanced                               — Production algorithms
+│       ├── Decoupled Look-Back                   — Single pass, as in CUB
+│       ├── Segmented Scan                        — Restart at segment heads (see 6)
+│       └── Scan by Key                           — Segments defined by equal keys
+├── 4. Optimization                               — Faster scans
+│   ├── Thread Coarsening (Three-Phase)           — Thread scan, block scan, add back
+│   ├── Register-Based Local Scan                 — Sequential scan in registers
+│   ├── Vectorized Loads                          — More bytes per instruction
+│   └── Kernel Fusion                             — Fuse flags / scatter with the scan
+├── 5. Common Errors & Testing                    — What breaks
+│   ├── Race without Ping-Pong                    — Hillis-Steele in one buffer
+│   ├── Wrong Block Offsets                       — Off-by-one block index
+│   ├── Inclusive / Exclusive Confusion           — Shifted results
+│   └── Edge Sizes                                — 1, 31, 32, 33, 1025
+├── 6. Benchmark                                  — GB/s vs cub::DeviceScan
+└── 7. Applications                               — Where it appears
+    ├── Stream Compaction                         — Output positions of kept elements
+    ├── Partition / Radix Sort                    — Destination offsets
+    ├── CSR Row Pointers                          — Scan of row lengths
+    ├── BFS Frontier                              — Offsets of new vertices
+    ├── Variable-Length Output Allocation         — Each thread's write range
+    └── Linear Recurrences / SSMs (Mamba)         — Parallel scan of recurrences
+
+    Depends on: 4 Reduction, 0.4 Warp Primitives
+    Used by: 6, 8, 9, 10, 14, 15
+
+6. Segmented Reduction / Segmented Scan  — Many independent reductions or scans in one array
+│
+├── 1. Fundamentals                      — The idea
+│   ├── Segments                         — Contiguous groups processed independently
+│   ├── Offsets Representation           — Segment s = [offsets[s], offsets[s+1])
+│   ├── Head Flags Representation        — 1 marks the first element of a segment
+│   ├── Variable Segment Lengths         — From 1 element to millions
+│   └── Load Imbalance                   — Main performance problem
+├── 2. Sequential Reference              — Reset the accumulator at each segment start
+├── 3. Parallel Algorithms               — Choose by segment length
+│   ├── A. Thread per Segment            — Tiny segments (1-8 elements)
+│   ├── B. Warp per Segment              — Medium segments, warp reduction
+│   ├── C. Block per Segment             — Long segments, block reduction
+│   ├── D. Flag-Based Segmented Scan     — (f1,v1)+(f2,v2) = (f1|f2, f2 ? v2 : v1+v2)
+│   ├── E. Reduce-by-Key / Scan-by-Key   — Segments defined by equal keys
+│   └── F. Load-Balanced (Merge-Based)   — Split total work evenly, ignore segment shape
+├── 4. Optimization                      — Faster segmented ops
+│   ├── Binning by Length                — Different kernels for short and long segments
+│   └── Sub-Warp Groups                  — 2, 4, 8, 16 lanes per segment
+├── 5. Common Errors & Testing           — What breaks
+│   ├── Empty Segments                   — Must give the identity
+│   ├── Off-by-One Offsets               — offsets has numSegments + 1 entries
+│   └── Skewed Lengths                   — Test one huge segment among tiny ones
+├── 6. Benchmark                         — cub::DeviceSegmentedReduce, thrust::reduce_by_key
+└── 7. Applications                      — Where it appears
+    ├── SpMV                             — Each CSR row is a segment
+    ├── Per-Sample Loss                  — Batch of variable-length sequences
+    ├── GNN Pooling                      — Per-graph aggregation
+    └── GROUP BY                         — Database aggregation after sort
+
+    Depends on: 4 Reduction, 5 Scan
+    Used by: 14 Sparse, 15 Graph
+
+7. Histogram                                   — Count how many values fall in each bin
+│
+├── 1. Fundamentals                            — The idea
+│   ├── Bin Definition / Range Mapping         — Value -> bin index
+│   ├── Uniform vs Non-Uniform Bins            — Arithmetic vs binary-search mapping
+│   ├── Contention                             — Many threads hit popular bins
+│   └── Distribution Dependence                — Speed depends on the data
+├── 2. Sequential Reference                    — hist[bin(x)]++ for every x
+├── 3. Parallel Algorithms                     — From naive to privatized
+│   ├── A. Global Atomic Histogram             — atomicAdd into global bins
+│   ├── B. Shared-Memory Histogram             — Block-private bins, then merge
+│   ├── C. Privatized (Per-Warp / Per-Thread)  — More copies, less contention
+│   ├── D. Warp-Aggregated Histogram           — __match_any_sync, one atomic per distinct bin
+│   ├── E. Aggregation of Consecutive Values   — Count runs before one atomic (PMPP)
+│   ├── F. Multi-Stage Histogram               — Partial histograms + reduction kernel
+│   ├── G. Many Bins                           — Bin chunks or global privatization
+│   └── H. Sort-Based Histogram                — Sort, then count run lengths, no atomics
+├── 4. Optimization                            — Faster histograms
+│   ├── Interleaved Partitioning               — Coarsened threads keep coalescing
+│   ├── Contiguous Partitioning                — Better for run aggregation, worse coalescing
+│   ├── Skip Empty Bins in Merge               — Fewer global atomics
+│   └── Shared Memory vs Occupancy             — Bigger private histograms cost occupancy
+├── 5. Common Errors & Testing                 — What breaks
+│   ├── Out-of-Range Values                    — Clamp or drop invalid bins
+│   ├── NaN / Float Inputs                     — Bin index computation must be safe
+│   ├── Counter Overflow                       — 32-bit counts for huge inputs
+│   ├── Missing Initialization                 — Zero the bins first
+│   └── Skewed Data Tests                      — Uniform, random, all-one-value
+├── 6. Benchmark                               — cub::DeviceHistogram
+└── 7. Applications                            — Where it appears
+    ├── Image Histograms / Equalization        — Intensity distributions
+    ├── Radix Sort                             — Digit counts per pass
+    ├── Quantization                           — Find value ranges
+    └── Data Analytics                         — Frequency counting
+
+    Depends on: 3 Scatter, 0.4 Atomics, 0.2 Shared Memory
+    Used by: 10 Radix Sort
+
+8. Compaction / Filtering                  — Keep elements that pass a test, packed together
+│
+├── 1. Fundamentals                        — The idea
+│   ├── Predicate                          — The keep / drop test
+│   ├── Flags                              — 1 = keep, 0 = drop
+│   ├── Stable vs Unstable                 — Keep input order or not
+│   └── Output Size                        — Unknown before running
+├── 2. Sequential Reference                — if (p(x)) out[k++] = x
+├── 3. Parallel Algorithms                 — Ways to find output positions
+│   ├── A. Atomic Compaction               — atomicAdd reserves a slot, unstable order
+│   ├── B. Scan-Based Compaction           — Flags, exclusive scan, scatter: stable
+│   ├── C. Warp Compaction                 — __ballot_sync + __popc(mask & lanemask_lt)
+│   ├── D. Block Compaction                — Block scan + one global offset per block
+│   └── E. Decoupled Look-Back Compaction  — Single pass, as in CUB
+├── 4. Optimization                        — Faster compaction
+│   ├── Warp-Aggregated Atomics            — One atomic per warp
+│   ├── Kernel Fusion                      — Predicate + scan + scatter in one kernel
+│   ├── Count-First vs Allocate-Max        — Two passes or worst-case buffer
+│   └── Mask Instead of Compaction         — Skip compaction if the next step can use flags
+├── 5. Common Errors & Testing             — What breaks
+│   ├── Wrong Offsets                      — Inclusive vs exclusive scan mix-up
+│   ├── Output Overflow                    — Buffer smaller than kept count
+│   ├── Wrong Count                        — last offset + last flag
+│   └── Selection Ratios                   — Test 0%, 1%, 50%, 100% kept
+├── 6. Benchmark                           — cub::DeviceSelect::If
+└── 7. Applications                        — Where it appears
+    ├── Graph Frontier                     — Next vertices to visit
+    ├── Particle Removal                   — Drop dead particles
+    ├── Detection Filtering                — Keep boxes above a score
+    ├── Work Lists                         — Only active items to the next kernel
+    └── MoE Token Routing                  — Tokens per expert
+
+    Depends on: 5 Scan, 3 Scatter, 0.4 Warp Primitives
+    Used by: 9 Partition, 15 Graph
+
+9. Partition                            — Split elements into groups by a predicate or key
+│
+├── 1. Fundamentals                     — The idea
+│   ├── Binary Partition                — True elements first, then false
+│   ├── Multi-Way Partition             — K categories
+│   ├── Three-Way Partition             — <, =, > pivot
+│   └── Stable vs Unstable              — Keep input order inside each group
+├── 2. Sequential Reference             — Two output regions
+├── 3. Parallel Algorithms              — Ways to partition
+│   ├── A. Atomic Partition             — Two atomic counters, unstable
+│   ├── B. Scan-Based Binary Partition  — Scan of true flags
+│   │   ├── True Position               — trueBefore
+│   │   └── False Position              — i - trueBefore + totalTrue
+│   ├── C. Block-Based Partition        — Local counts + global block offsets
+│   └── D. Multi-Way Partition          — Histogram + scan + scatter = one radix pass
+├── 4. Optimization                     — Faster partitions
+│   ├── Warp Aggregation                — Warp-level counts
+│   └── Fusion with Compaction          — Both sides in one kernel
+├── 5. Common Errors & Testing          — What breaks
+│   ├── Wrong Boundary                  — totalTrue off by one
+│   ├── All-True / All-False            — Edge cases
+│   └── Stability Errors                — Check input order inside groups
+├── 6. Benchmark                        — cub::DevicePartition
+└── 7. Applications                     — Where it appears
+    ├── Quicksort                       — Partition around a pivot
+    ├── Radix Sort                      — One pass = multi-way partition
+    └── Bucketing / Load Balancing      — Group work by type or size
+
+    Depends on: 8 Compaction, 5 Scan
+    Used by: 10 Sorting
+
+10. Sorting                                     — Put elements in order
+│
+├── 1. Fundamentals                             — The idea
+│   ├── Comparison vs Non-Comparison            — Compare keys or use their bits
+│   ├── Stable vs Unstable                      — Equal keys keep input order
+│   ├── Key-Value Sorting                       — Payload moves with the key
+│   ├── Lower Bound O(N log N)                  — For comparison sorts
+│   └── Sorting is Memory-Bound                 — Every pass moves all the data
+├── 2. Sequential Reference                     — std::sort / std::stable_sort
+├── 3. Parallel Algorithms                      — Families of GPU sorts
+│   ├── A. Odd-Even Transposition               — Educational, O(N^2) work
+│   ├── B. Bitonic Sort                         — Sorting network
+│   │   ├── Compare-and-Swap                    — Data-independent steps
+│   │   ├── Bitonic Merge                       — log n steps per merge
+│   │   ├── O(N log^2 N) Work, O(log^2 N) Span  — More work, very regular
+│   │   ├── Power-of-Two Padding                — Pad with +inf
+│   │   └── Shared-Memory Steps                 — Small strides inside a block
+│   ├── C. Radix Sort (LSD)                     — Fastest for integer and float keys
+│   │   ├── Digit Extraction                    — r bits per pass
+│   │   ├── Histogram                           — Digit counts per block
+│   │   ├── Scan                                — Global digit offsets
+│   │   ├── Stable Scatter                      — Rank within digit, keep order
+│   │   ├── Float / Signed Key Transform        — Flip bits so unsigned order is numeric
+│   │   ├── Radix Width Selection               — Fewer passes vs bigger histograms
+│   │   └── Onesweep                            — Single-pass radix with decoupled look-back
+│   ├── D. Merge Sort                           — Sort tiles, then merge
+│   │   ├── Block-Level Tile Sort               — Bitonic or radix in shared memory
+│   │   ├── Parallel Merge by Rank              — Binary search positions
+│   │   └── Co-Rank Function / Merge Path       — Equal-size merge pieces
+│   ├── E. Sample Sort / Bucket Sort            — Splitters, buckets, local sorts
+│   └── F. Advanced                             — Special cases
+│       ├── Segmented Sort                      — Many small independent sorts
+│       ├── Top-k / Radix Select                — k largest without a full sort
+│       └── Key-Value with Large Payloads       — Sort (key, index), gather later
+├── 4. Optimization                             — Faster sorts
+│   ├── Local Sort Before Scatter               — Coalesced global writes
+│   ├── Begin / End Bit                         — Skip unused key bits
+│   └── Shared / Register Sorting               — Small sorts on-chip
+├── 5. Common Errors & Testing                  — What breaks
+│   ├── Stability Violations                    — Unstable digit pass
+│   ├── Signed / Float Ordering                 — Raw bits sort negatives wrong
+│   ├── NaN Handling                            — Define where NaNs go
+│   ├── Non-Power-of-Two                        — Bitonic padding
+│   └── Duplicate Keys                          — Ties and stability
+├── 6. Benchmark                                — cub::DeviceRadixSort, thrust::sort
+└── 7. Applications                             — Where it appears
+    ├── Databases                               — ORDER BY, GROUP BY, joins
+    ├── Spatial Sorting                         — Morton codes, BVH building
+    ├── MoE                                     — Sort tokens by expert
+    ├── Deduplication                           — Sort + unique
+    └── COO -> CSR                              — Sort entries by row
+
+    Depends on: 7 Histogram, 5 Scan, 3 Scatter, 9 Partition
+    Used by: 14 Sparse, databases, MoE
+
+──────── Track B — Tiling & Data Reuse — Load data once into fast memory, use it many times ────────
+
+
+11. Stencil / Convolution                      — Each output from a neighbourhood of inputs
+│
+├── 1. Fundamentals                            — The idea
+│   ├── Neighbourhood / Radius                 — How far the stencil reaches
+│   ├── Kernel Shape                           — Cross (star) vs box
+│   ├── Dimensions (1D / 2D / 3D)              — Signals, images, volumes
+│   ├── Boundary Conditions                    — Zero, clamp, reflect, valid-only
+│   ├── Stencil vs Convolution                 — Convolution = weighted stencil
+│   ├── Data Reuse                             — Neighbours share inputs
+│   └── Work O(N*K), Span O(1) per Step        — K = points in the stencil
+├── 2. Sequential Reference                    — Nested loops over outputs and neighbours
+├── 3. Parallel Algorithms                     — From direct to blocked
+│   ├── A. Direct (Global Memory)              — Each thread reads its neighbours
+│   ├── B. Shared-Memory Tiled                 — Tile + halo loaded once per block
+│   │   ├── Halo / Ghost Cells                 — Extra border elements
+│   │   ├── Input-Tile vs Output-Tile Mapping  — Block sized to input or output tile
+│   │   └── Halo Overhead Ratio                — Small tiles waste more loads
+│   ├── C. Constant-Memory Filter              — Weights broadcast to all threads
+│   ├── D. Separable                           — K x K filter as two 1D passes (2K vs K^2)
+│   ├── E. Iterative (Ping-Pong Buffers)       — Repeated time steps, never in place
+│   ├── F. Register Tiling / 2.5D              — March along z, keep planes in registers
+│   └── G. Temporal Blocking                   — Several time steps per tile load
+├── 4. Optimization                            — Faster stencils
+│   ├── Thread Coarsening                      — Several outputs per thread
+│   ├── Coalesced Tile Loads                   — Load rows, not columns
+│   ├── Tile Size Tuning                       — Reuse vs occupancy
+│   └── Asynchronous Tile Loading              — cp.async / TMA (Ampere+ / Hopper)
+├── 5. Common Errors & Testing                 — What breaks
+│   ├── Halo Misconfiguration                  — Missing border elements
+│   ├── Boundary Errors                        — Wrong policy at the edges
+│   ├── Missing __syncthreads                  — Use before the tile is loaded
+│   └── In-Place Update Hazard                 — Overwrite values still needed
+├── 6. Benchmark                               — % of peak bandwidth; cuDNN for convolution
+└── 7. Applications                            — Where it appears
+    ├── Image Filters                          — Blur, sharpen, edge detection
+    ├── PDE Solvers                            — Heat equation, Jacobi
+    ├── CNN Convolution                        — Direct or im2col + GEMM
+    └── Cellular Automata                      — Game of Life
+
+    Depends on: 0.2 Shared + Constant Memory, 1 Map
+    Used by: 13 GEMM (tiling ideas), CNNs, simulations
+
+12. Matrix Transpose               — out[j][i] = in[i][j]: pure data movement
+│
+├── 1. Fundamentals                — The idea
+│   ├── Row-Major vs Column-Major  — Memory layout of 2D data
+│   ├── Read vs Write Pattern      — One side is always strided
+│   └── Zero Arithmetic            — Measure only bandwidth
+├── 2. Sequential Reference        — Swap indices, square and non-square
+├── 3. Parallel Algorithms         — From naive to padded
+│   ├── A. Naive                   — Read-coalesced or write-coalesced, never both
+│   ├── B. Shared-Memory Tiled     — Coalesced read, transpose in tile, coalesced write
+│   ├── C. Padded Tile [32][33]    — Removes 32-way bank conflicts
+│   ├── D. Thread Coarsening       — 32 x 8 block, 4 elements per thread
+│   └── E. Advanced                — Special cases
+│       ├── In-Place Transpose     — Easy for square, hard for non-square
+│       └── Tensor Permute         — NCHW <-> NHWC
+├── 4. Optimization                — Faster transposes
+│   ├── Vectorized Access          — Wider loads and stores
+│   └── Tile Size Selection        — 32 x 32 is standard
+├── 5. Common Errors & Testing     — What breaks
+│   ├── Non-Square Errors          — Swapped width and height
+│   ├── Tile Boundary Errors       — Partial edge tiles
+│   └── Bank Conflicts             — Forgot the padding
+├── 6. Benchmark                   — vs copy kernel (the upper bound), cublasSgeam
+└── 7. Applications                — Where it appears
+    ├── Layout Conversion          — Between kernels and libraries
+    ├── 2D FFT                     — Row FFTs + transpose + row FFTs
+    └── Attention                  — K transpose
+
+    Depends on: 0.2 Coalescing + Banks
+    Used by: 13 GEMM, FFT, layout conversions
+
+13. Matrix Multiplication (GEMM)          — C = A x B, the most important AI kernel
+│
+├── 1. Fundamentals                       — The idea
+│   ├── Dimensions M x K x N              — A is M x K, B is K x N
+│   ├── FLOPs = 2 * M * N * K             — Multiply + add per term
+│   ├── Arithmetic Intensity              — Grows with tile size
+│   ├── Memory-Bound -> Compute-Bound     — What tiling achieves
+│   └── Work O(MNK), Span O(log K)        — Tree sum per output
+├── 2. Sequential Reference               — Triple loop, i-k-j order for cache
+├── 3. Parallel Algorithms                — The optimization ladder
+│   ├── A. Naive                          — One thread per output, reads from global
+│   ├── B. Coalesced Mapping              — threadIdx.x along columns
+│   ├── C. Shared-Memory Tiling           — A and B tiles, reuse TILE times
+│   ├── D. Register Tiling (Thread Tile)  — Each thread computes TM x TN outputs
+│   ├── E. Vectorized + Double Buffering  — float4 loads, load next tile while computing
+│   ├── F. Warp Tiling                    — Warp-level sub-tiles (CUTLASS structure)
+│   ├── G. Tensor Cores                   — WMMA / MMA, FP16 / BF16 / TF32 / FP8
+│   └── H. Advanced                       — Production techniques
+│       ├── Async Copy / Pipelines        — cp.async multi-stage (Ampere)
+│       ├── TMA + WGMMA                   — Hopper bulk copies and warpgroup MMA
+│       ├── Warp Specialization           — Producer and consumer warps
+│       ├── Split-K / Stream-K            — Parallelize over K for small M, N
+│       ├── Batched GEMM                  — Many small GEMMs in one launch
+│       ├── Epilogue Fusion               — Bias, activation, quantization after GEMM
+│       └── Threadblock Swizzling         — Block order for L2 reuse
+├── 4. Optimization                       — Tuning knobs
+│   ├── Tile Sizes (BM, BN, BK, TM, TN)   — Reuse vs registers vs occupancy
+│   ├── Bank-Conflict Avoidance           — Padding or swizzled layouts
+│   └── Register Pressure                 — Watch for spills
+├── 5. Common Errors & Testing            — What breaks
+│   ├── Tile Boundary Errors              — Zero-fill outside the matrix
+│   ├── Missing Second __syncthreads      — Tile overwritten while in use
+│   ├── Row-Major vs cuBLAS Column-Major  — Swap A/B and M/N
+│   └── Precision Differences             — TF32 / FP16 vs FP32 reference
+├── 6. Benchmark                          — % of cuBLAS and % of peak FLOPs
+└── 7. Applications                       — Where it appears
+    ├── Linear Layers                     — Every MLP layer
+    ├── Attention                         — Q * K^T and P * V
+    ├── Convolution via im2col            — CNNs as GEMM
+    └── Scientific Computing              — Dense linear algebra
+
+    Depends on: 11 Tiling, 12 Transpose, 0.2 Shared + Registers
+    Used by: 18 Tensor Cores, 19 Attention, all deep learning
+
+──────── Track C — Irregular Computation — Data with unpredictable structure ────────
+
+
+14. Sparse Computation              — Store and compute only the non-zeros
+│
+├── 1. Fundamentals                 — The idea
+│   ├── NNZ / Sparsity Ratio        — How empty the matrix is
+│   ├── Irregular Access            — Index chasing
+│   ├── Load Imbalance              — Rows of very different lengths
+│   └── Low Arithmetic Intensity    — SpMV ~ 2 FLOPs per 12 bytes
+├── 2. Storage Formats              — Choose by access pattern
+│   ├── COO                         — (row, col, value) triplets
+│   ├── CSR                         — rowPtr (scan of row lengths) + col + val
+│   ├── CSC                         — CSR by columns
+│   ├── ELL / SELL-C-sigma          — Padded fixed-length rows, coalesced
+│   ├── HYB                         — ELL + COO for long rows
+│   ├── BSR / Block Sparse          — Small dense blocks
+│   └── 2:4 Structured Sparsity     — Sparse Tensor Cores (Ampere+)
+├── 3. Parallel Algorithms          — SpMV and beyond
+│   ├── A. Scalar CSR SpMV          — Thread per row
+│   ├── B. Vector CSR SpMV          — Warp per row, coalesced
+│   ├── C. COO SpMV                 — Thread per non-zero + atomics
+│   ├── D. Merge-Based SpMV / CSR5  — Perfect load balance
+│   ├── E. SpMM                     — Sparse x dense matrix
+│   ├── F. SDDMM                    — Dense x dense sampled at sparse positions
+│   ├── G. SpGEMM                   — Sparse x sparse
+│   └── H. Format Conversion        — COO -> CSR by sort + scan
+├── 4. Optimization                 — Faster sparse code
+│   ├── Row Binning                 — Kernel per row-length class
+│   ├── Matrix Reordering (RCM)     — Better locality
+│   └── Sub-Warp per Row            — For short rows
+├── 5. Common Errors & Testing      — What breaks
+│   ├── Invalid Row Pointers        — rowPtr must have rows + 1 entries
+│   ├── Unsorted Column Indices     — Some algorithms need sorted columns
+│   ├── Empty Rows                  — Must still write the output
+│   └── Index Overflow              — nnz > 2^31
+├── 6. Benchmark                    — GB/s, vs cuSPARSE
+└── 7. Applications                 — Where it appears
+    ├── Iterative Solvers           — CG, GMRES
+    ├── Graph Neural Networks       — Message passing as SpMM
+    ├── Sparse Attention            — SDDMM + SpMM
+    └── Recommendation Systems      — Sparse user-item data
+
+    Depends on: 5 Scan, 6 Segmented Reduction, 2 Gather, 10 Sorting
+    Used by: 15 Graph, GNNs, solvers
+
+15. Graph Computation                        — Traverse and analyze vertices and edges
+│
+├── 1. Fundamentals                          — The idea
+│   ├── Directed / Undirected / Weighted     — Graph types
+│   ├── CSR (Out-Edges) / CSC (In-Edges)     — Push uses CSR, pull uses CSC
+│   ├── Edge List (COO)                      — Simple input format
+│   ├── Degree Distribution                  — Power-law graphs are imbalanced
+│   └── Frontier                             — Active vertices of one iteration
+├── 2. Sequential Reference                  — Queue BFS, Dijkstra, Union-Find
+├── 3. Parallel Algorithms                   — Main graph kernels
+│   ├── A. BFS                               — Level by level
+│   │   ├── Top-Down (Push)                  — Frontier vertices visit neighbours
+│   │   ├── Bottom-Up (Pull)                 — Unvisited vertices look for a parent
+│   │   ├── Direction-Optimizing             — Switch push <-> pull by frontier size
+│   │   ├── atomicCAS on Visited             — First discoverer wins
+│   │   └── Frontier via Compaction / Queue  — Build the next frontier
+│   ├── B. Frontier Expansion Strategies     — Mapping work to threads
+│   │   ├── Vertex-Parallel                  — Thread per frontier vertex
+│   │   ├── Edge-Parallel                    — Scan of degrees, thread per edge
+│   │   └── Warp-Centric                     — Warp per high-degree vertex
+│   ├── C. Shortest Paths                    — Weighted distances
+│   │   ├── Bellman-Ford                     — Relax all edges with atomicMin
+│   │   └── Delta-Stepping                   — Buckets of width delta
+│   ├── D. Connected Components              — Group connected vertices
+│   │   ├── Label Propagation                — Min label spreads, O(diameter) rounds
+│   │   └── Shiloach-Vishkin / Afforest      — Hooking + pointer jumping
+│   ├── E. PageRank                          — Repeated SpMV until convergence
+│   └── F. Triangle Counting                 — Intersect sorted neighbour lists
+├── 4. Optimization                          — Faster graph code
+│   ├── Degree-Based Load Balancing          — Different mapping per degree
+│   ├── Graph Reordering                     — Locality of neighbour accesses
+│   └── Warp-Aggregated Queue Insert         — Fewer atomics on the frontier
+├── 5. Common Errors & Testing               — What breaks
+│   ├── Duplicate Frontier Vertices          — Missing atomic visited check
+│   ├── Missing Counter Reset                — nextSize not zeroed each level
+│   └── Infinite Iteration                   — Wrong convergence test
+├── 6. Benchmark                             — TEPS, vs cuGraph / Gunrock
+└── 7. Applications                          — Where it appears
+    ├── Social Networks                      — Reachability, communities
+    ├── Web Graphs                           — PageRank
+    ├── GNNs                                 — Neighbour aggregation
+    └── Road Networks                        — Shortest paths
+
+    Depends on: 14 Sparse, 8 Compaction, 5 Scan, 0.4 Atomics
+    Used by: GNNs, network analysis
+
+
+════════════════════════════════════════════════════════════════════════════════════════════════════
+PHASE 2 — AI KERNELS
+Patterns combined into transformer building blocks
+════════════════════════════════════════════════════════════════════════════════════════════════════
+
+
+16. Softmax                                  — Normalize each row into probabilities
+│
+├── 1. Fundamentals                          — The idea
+│   ├── softmax(x)_i = exp(x_i - max) / sum  — Row-wise definition
+│   ├── Max Subtraction                      — Prevents exp overflow
+│   └── Row-Wise Reductions                  — One max + one sum per row
+├── 2. Sequential Reference                  — Three passes: max, sum, normalize
+├── 3. Parallel Algorithms                   — Faster versions
+│   ├── A. Naive 3-Kernel Softmax            — Separate max, sum, divide kernels
+│   ├── B. Fused Block-per-Row               — One kernel, block reductions
+│   ├── C. Warp-per-Row                      — Short rows, shuffles only
+│   └── D. Online Softmax                    — Running (max, sum) with rescaling, 2 passes
+├── 4. Optimization                          — Faster softmax
+│   ├── Vectorized Loads                     — Read rows with float4
+│   ├── Keep Row in Registers                — One global read when the row fits
+│   └── Fast Exp (__expf)                    — Faster, slightly less accurate
+├── 5. Common Errors & Testing               — What breaks
+│   ├── Overflow / NaN                       — Missing max subtraction
+│   ├── Empty-State Merge                    — -inf - (-inf) = NaN in online merge
+│   └── Masked Positions                     — -inf entries in attention masks
+├── 6. Benchmark                             — GB/s vs PyTorch / cuDNN softmax
+└── 7. Applications                          — Where it appears
+    ├── Attention Weights                    — softmax(Q * K^T)
+    └── Classification Output                — Class probabilities
+
+    Depends on: 4 Reduction, 1 Map
+    Used by: 19 Attention
+
+17. LayerNorm / RMSNorm              — Normalize each row by its statistics
+│
+├── 1. Fundamentals                  — The idea
+│   ├── LayerNorm                    — (x - mean) / sqrt(var + eps) * gamma + beta
+│   ├── RMSNorm                      — x / sqrt(mean(x^2) + eps) * gamma
+│   └── Mean and Variance            — Two reductions per row
+├── 2. Sequential Reference          — Two-pass mean, then variance
+├── 3. Parallel Algorithms           — Ways to compute statistics
+│   ├── A. Two-Pass Block Reduction  — Mean first, then sum of squared deviations
+│   ├── B. Welford (Online)          — Mean and variance in one pass, mergeable
+│   ├── C. Warp-per-Row              — Short rows
+│   └── D. Fused Residual + Norm     — Add residual and normalize in one kernel
+├── 4. Optimization                  — Faster norms
+│   ├── Row in Registers / Shared    — Avoid re-reading global memory
+│   └── Vectorized Loads             — float4 / half2
+├── 5. Common Errors & Testing       — What breaks
+│   ├── Catastrophic Cancellation    — E[x^2] - E[x]^2 loses precision
+│   ├── eps Placement                — Inside the square root
+│   └── FP16 Overflow                — Accumulate in FP32
+├── 6. Benchmark                     — vs PyTorch / Apex fused LayerNorm
+└── 7. Applications                  — Every transformer block
+
+    Depends on: 4 Reduction
+    Used by: transformer layers
+
+18. Tensor Cores & Mixed Precision              — Hardware matrix math in low precision
+│
+├── 1. Fundamentals                             — The idea
+│   ├── Number Formats                          — FP32, TF32, FP16, BF16, FP8, FP4
+│   ├── Range vs Precision                      — Exponent bits vs mantissa bits
+│   └── Accumulate in FP32                      — Low-precision inputs, high-precision sums
+├── 2. Programming Interfaces                   — From easy to low level
+│   ├── A. WMMA API                             — Fragments, load / mma / store (Volta+)
+│   ├── B. mma.sync (PTX)                       — Warp-level MMA with explicit layouts
+│   ├── C. WGMMA (Hopper)                       — Warpgroup MMA from shared memory
+│   ├── D. tcgen05 / Tensor Memory (Blackwell)  — Newest generation
+│   └── E. Libraries                            — cuBLASLt, CUTLASS
+├── 3. Optimization                             — Feeding the Tensor Cores
+│   ├── Shared-Memory Staging                   — Tiles staged before MMA
+│   ├── Swizzled Layouts                        — Conflict-free fragment loads
+│   └── Pipelining                              — Async copies overlap MMA
+├── 4. Common Errors & Testing                  — What breaks
+│   ├── Alignment / Size Multiples              — Dimensions must be multiples of 8 / 16
+│   └── Precision Loss                          — Compare with tolerance
+└── 5. Applications                             — GEMM, convolution, attention
+
+    Depends on: 13 GEMM
+    Used by: 19 Attention, all training and inference
+
+19. Attention & FlashAttention          — softmax(Q K^T / sqrt(d)) V without the N x N matrix
+│
+├── 1. Fundamentals                     — The idea
+│   ├── Q, K, V                         — Query, key and value matrices
+│   ├── Scores = Q * K^T                — N x N matrix, memory problem
+│   ├── Causal Mask                     — Only past positions
+│   └── Memory Complexity O(N^2)        — Why naive attention is slow
+├── 2. Sequential Reference             — GEMM, softmax, GEMM
+├── 3. Parallel Algorithms              — From naive to fused
+│   ├── A. Naive 3-Kernel Attention     — Writes the N x N matrix to memory
+│   ├── B. FlashAttention               — Tiles of Q, K, V + online softmax, no N x N matrix
+│   ├── C. FlashAttention-2             — Better work split across warps
+│   ├── D. FlashAttention-3             — Hopper: TMA, WGMMA, FP8
+│   ├── E. Paged Attention              — KV cache in pages (vLLM)
+│   └── F. Multi-Query / Grouped-Query  — Shared K, V heads
+├── 4. Optimization                     — Faster attention
+│   ├── Kernel Fusion                   — Everything in one kernel
+│   └── Recomputation in Backward       — Recompute instead of storing
+├── 5. Common Errors & Testing          — What breaks
+│   ├── Online Rescaling Errors         — Wrong max correction
+│   └── Mask Handling                   — Fully masked rows
+├── 6. Benchmark                        — vs PyTorch SDPA / FlashAttention library
+└── 7. Applications                     — LLM training and inference
+
+    Depends on: 13 GEMM, 16 Softmax, 18 Tensor Cores
+    Used by: transformers
+
+20. Kernel Fusion & Quantization              — Fewer memory round trips, fewer bits
+│
+├── 1. Kernel Fusion                          — Combine kernels
+│   ├── Element-wise Fusion                   — Chains of maps in one kernel
+│   ├── Reduction Fusion                      — Norms with residual adds
+│   ├── GEMM Epilogue Fusion                  — Bias + activation after GEMM
+│   └── Fused MLP / Rotary Embedding          — Common transformer fusions
+├── 2. Quantization Kernels                   — Lower precision storage and math
+│   ├── Scale / Zero-Point                    — Map floats to integers
+│   ├── Per-Tensor / Per-Channel / Per-Group  — Granularity of scales
+│   ├── INT8 / FP8 / INT4                     — Common formats
+│   └── Dequantize-in-GEMM                    — Unpack inside the GEMM kernel
+└── 3. Tools                                  — Who writes fused kernels
+    ├── Triton                                — Block-level Python kernels
+    ├── torch.compile                         — Automatic fusion
+    └── CUTLASS Epilogues                     — Custom fused GEMMs
+
+    Depends on: 1 Map, 13 GEMM, 18 Tensor Cores
+    Used by: inference engines
+
+
+════════════════════════════════════════════════════════════════════════════════════════════════════
+PHASE 3 — SYSTEM-LEVEL CUDA
+Keeping the whole GPU (and several GPUs) busy
+════════════════════════════════════════════════════════════════════════════════════════════════════
+
+
+21. Streams, Events & Overlap                  — Run copies and kernels at the same time
+│
+├── 1. Streams                                 — Ordered queues of GPU work
+│   ├── Default (Legacy) Stream                — Implicitly synchronizes with others
+│   ├── Per-Thread Default Stream              — --default-stream per-thread
+│   └── Non-Blocking Streams / Priorities      — Independent queues
+├── 2. Events                                  — Markers in streams
+│   ├── cudaEventRecord / cudaStreamWaitEvent  — Cross-stream dependencies
+│   ├── Timing with Events                     — GPU-side measurement
+│   └── cudaLaunchHostFunc                     — CPU callback in stream order
+├── 3. Overlap                                 — Hiding transfer time
+│   ├── Copy Engines                           — H2D and D2H in parallel with kernels
+│   ├── Chunked Pipelines                      — Copy chunk k+1 while computing chunk k
+│   ├── Pinned Memory Requirement              — Async copies need pinned buffers
+│   └── Concurrent Kernels                     — Small kernels share the GPU
+└── 4. Common Errors                           — What breaks
+    ├── Accidental Default-Stream Sync         — Kills overlap
+    └── Pageable Memory                        — Async copy becomes synchronous
+
+    Depends on: 0.3 Host Memory
+    Used by: 22 Graphs, 23 Multithreading, 24 Multi-GPU
+
+22. CUDA Graphs                        — Record work once, launch it many times
+│
+├── 1. Fundamentals                    — The idea
+│   ├── Launch Overhead                — CPU cost per kernel launch
+│   └── Define / Instantiate / Launch  — Three-stage model
+├── 2. Building Graphs                 — Two ways
+│   ├── Stream Capture                 — Record existing stream code
+│   ├── Explicit API                   — Add nodes and dependencies by hand
+│   └── Child Graphs                   — Captured library calls as one node
+├── 3. Updating Graphs                 — Change without re-instantiating
+│   ├── cudaGraphExecUpdate            — Same topology, new parameters
+│   └── Kernel Node Params             — Change arguments of one node
+├── 4. Advanced Nodes                  — Newer features
+│   ├── Memory Nodes                   — Allocate inside the graph
+│   └── Conditional Nodes              — if / while on the GPU
+└── 5. Common Errors                   — What breaks
+    ├── Sync Inside Capture            — Capture fails
+    └── Unjoined Streams               — Forked stream not joined back
+
+    Depends on: 21 Streams
+    Used by: training loops, inference servers
+
+23. Multithreading, MPS & MIG     — Sharing GPUs between threads and processes
+│
+├── 1. Multithreading             — Many CPU threads, one GPU
+│   ├── One Context per Process   — Threads share it
+│   ├── One Stream per Thread     — Independent work in parallel
+│   └── OpenMP / std::thread      — CPU threading tools
+├── 2. MPS                        — Kernels from several processes run together
+│   ├── Time Slicing vs MPS       — Default sharing vs true concurrency
+│   ├── MPI Ranks on One GPU      — Main use case
+│   └── Active Thread Percentage  — Limit SMs per client
+└── 3. MIG                        — Hardware partitions of one GPU (A100 / H100)
+    └── Isolation                 — Separate memory and SMs per instance
+
+    Depends on: 21 Streams
+    Used by: inference serving, HPC jobs
+
+24. Multi-GPU in One Node           — Several GPUs in one machine
+│
+├── 1. Device Management            — cudaSetDevice, one stream set per GPU
+├── 2. Peer-to-Peer                 — Direct GPU-to-GPU access
+│   ├── cudaDeviceEnablePeerAccess  — Allow direct access
+│   ├── cudaMemcpyPeerAsync         — Copy between GPUs
+│   └── NVLink / NVSwitch vs PCIe   — Link speed decides
+├── 3. Work Splitting               — Divide data between GPUs
+│   ├── Domain Decomposition        — Each GPU owns a part
+│   └── Halo Exchange               — Share border data between parts
+└── 4. Topology                     — nvidia-smi topo -m, NUMA affinity
+
+    Depends on: 21 Streams
+    Used by: 26 Collectives
+
+25. Libraries          — Know when not to write a kernel
+│
+├── Thrust             — STL-like algorithms on the GPU
+├── CUB                — Warp, block and device primitives
+├── libcu++ (CCCL)     — cuda::atomic, barrier, pipeline
+├── cuBLAS / cuBLASLt  — Dense linear algebra, fused GEMM
+├── CUTLASS / CuTe     — Templates for custom GEMMs
+├── cuSPARSE           — Sparse linear algebra
+├── cuFFT              — Fast Fourier transforms
+├── cuRAND             — Random numbers
+├── cuDNN              — Deep-learning primitives
+├── cuGraph            — Graph analytics
+└── NCCL               — Multi-GPU collectives
+
+    Depends on: the matching pattern in Phase 1
+    Used by: production code
+
+
+════════════════════════════════════════════════════════════════════════════════════════════════════
+PHASE 4 — DISTRIBUTED GPU COMPUTING
+Many GPUs across many machines
+════════════════════════════════════════════════════════════════════════════════════════════════════
+
+
+26. Collectives & NCCL         — Communication patterns between GPUs
+│
+├── 1. Collectives             — The standard operations
+│   ├── Broadcast              — One GPU sends to all
+│   ├── Reduce                 — All send, one gets the sum
+│   ├── All-Reduce             — Everyone gets the sum
+│   ├── All-Gather             — Everyone gets all pieces
+│   ├── Reduce-Scatter         — Everyone gets one summed piece
+│   ├── All-to-All             — Everyone sends a piece to everyone (MoE)
+│   └── Send / Recv            — Point-to-point (pipeline parallel)
+├── 2. Algorithms              — How collectives are implemented
+│   ├── Ring All-Reduce        — Reduce-scatter + all-gather, bandwidth-optimal
+│   ├── Tree All-Reduce        — O(log P) steps, low latency
+│   └── Alpha-Beta Cost Model  — latency + size / bandwidth
+└── 3. NCCL                    — The library
+    ├── Communicators          — ncclCommInitRank / InitAll
+    ├── Group Calls            — ncclGroupStart / End
+    ├── Streams                — Collectives run in CUDA streams
+    ├── nccl-tests             — Measure bus bandwidth
+    └── NCCL_DEBUG=INFO        — See chosen algorithms and links
+
+    Depends on: 4 Reduction, 24 Multi-GPU
+    Used by: 28 Parallelism Strategies
+
+27. MPI + CUDA & GPUDirect  — Multi-node GPU programs
+│
+├── 1. MPI Basics           — Ranks, one process per GPU, mpirun / srun
+├── 2. CUDA-Aware MPI       — Pass device pointers to MPI
+├── 3. GPUDirect P2P        — Direct GPU-to-GPU in one node
+├── 4. GPUDirect RDMA       — NIC reads GPU memory directly
+└── 5. Networks             — InfiniBand, RoCE, Ethernet
+
+    Depends on: 24 Multi-GPU
+    Used by: HPC, distributed training
+
+28. Parallelism Strategies        — How training is split across GPUs
+│
+├── Data Parallel (DDP)           — Same model, different data, All-Reduce gradients
+├── Gradient Bucketing & Overlap  — Communicate while backward runs
+├── ZeRO / FSDP                   — Shard optimizer, gradients, parameters
+├── Tensor Parallel               — Split each layer's matrices
+├── Pipeline Parallel             — Split layers into stages
+├── Sequence / Context Parallel   — Split long sequences
+├── Expert Parallel (MoE)         — Experts on different GPUs, All-to-All
+└── Profiling Distributed Jobs    — Compute vs communication on the timeline
+
+    Depends on: 26 Collectives
+    Used by: large-model training
+
+
+════════════════════════════════════════════════════════════════════════════════════════════════════
+PHASE 5 — ADVANCED PERFORMANCE ENGINEERING
+Getting the last 2x
+════════════════════════════════════════════════════════════════════════════════════════════════════
+
+
+29. Roofline & Analysis-Driven Optimization  — Find the limiter, fix it, repeat
+│
+├── Roofline Model                           — Performance vs arithmetic intensity
+├── Ridge Point                              — Where memory-bound becomes compute-bound
+├── Memory / Compute / Latency Bound         — The three limiters
+├── Speed of Light                           — % of the hardware peak
+└── ADO Loop                                 — Profile, fix the biggest limiter, profile again
+
+    Depends on: 0.2, 0.5
+
+30. Nsight Deep Dive            — Reading the profilers
+│
+├── Nsight Systems Timeline     — Gaps, overlap, CPU vs GPU
+├── Nsight Compute SOL Section  — % of peak memory and compute
+├── Memory Workload Analysis    — Sectors per request, cache hit rates
+├── Warp State Statistics       — Stall reasons
+├── Source View (-lineinfo)     — Cost per source line
+└── Occupancy Section           — What limits active warps
+
+    Depends on: 0.5
+
+31. Modern Architecture Features  — Ampere, Hopper, Blackwell
+│
+├── cp.async                      — Global -> shared without registers (Ampere)
+├── TMA                           — Bulk tensor copies (Hopper)
+├── mbarrier                      — Async transaction barriers
+├── Thread Block Clusters         — Distributed shared memory (Hopper)
+├── Warp Specialization           — Producer / consumer warps
+└── L2 Persistence                — Keep hot data in L2
+
+    Depends on: 13 GEMM, 0.4
+
+32. Kernel Languages & Low-Level Reading  — Beyond CUDA C++
+│
+├── CUTLASS / CuTe                        — Layout algebra for high-performance kernels
+├── Triton                                — Python block-level kernels
+├── PyTorch C++/CUDA Extensions           — Call your kernels from Python
+├── PTX                                   — Read the virtual ISA
+└── SASS (cuobjdump, nvdisasm)            — Read the real machine code
+
+    Depends on: Phases 1-2
