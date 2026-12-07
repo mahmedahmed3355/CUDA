@@ -35,7 +35,7 @@
 //     4. Grid-stride + __launch_bounds__
 //     5. Grid-stride + manual unroll x4 (loads first)
 //     6. float4 + separate scalar tail kernel
-//     7. float4 + grid-stride + unroll x4
+//     7. float4 + grid-stride + unroll x4  
 //     8. float4 + grid-stride + scalar tail in one kernel
 //     9. Kernel fusion: residual add + ReLU (2 kernels vs 1 fused)
 //    10. Read-only data path (__ldg)
@@ -43,6 +43,7 @@
 //    12. FP16 (half2)
 //    13. BF16 (bfloat162)
 //    14. In-place accumulate A += B (aliasing, no __restrict__)
+//    15  Float4 Vectorization + Manual Unrolling ×4
 // ============================================================================
 
 #include <cuda_runtime.h>
@@ -129,6 +130,8 @@ __global__ void vadd_baseline(const float* A, const float* B, float* C, int N)
 //   - Better alias analysis and scheduling; documents the contract.
 // Disadvantages:
 //   - No guaranteed speed-up; a false promise is undefined behaviour.
+//const	This pointer cannot modify the data through this access path.
+//__restrict__	The restricted pointer's accessed memory does not overlap with memory accessed through other relevant restricted pointers, as required by the contract.
 
 __global__ void vadd_restrict(const float* __restrict__ A, const float* __restrict__ B,
                               float* __restrict__ C, int N)
@@ -147,14 +150,15 @@ __global__ void vadd_restrict(const float* __restrict__ A, const float* __restri
 // Memory optimization: none new; coalesced in every iteration.
 // Use when: N is huge or unknown; you want a fixed, controllable grid.
 // Why:    flexible distribution; base structure for coarsening.
-//
+// blockDim.x: num of Threads in Block.
+// gridDim.x: Num of  Blocks.
+// stride: total numof Threads in the Grid. Stride = blockDim.x * gridDim.x 
 // Advantages:
 //   - Any N with a fixed grid; fewer blocks to schedule.
 // Disadvantages:
 //   - Loop overhead; a bad grid size under-fills the GPU.
 
-__global__ void vadd_grid_stride(const float* __restrict__ A, const float* __restrict__ B,
-                                 float* __restrict__ C, int N)
+__global__ void vadd_grid_stride(const float* __restrict__ A, const float* __restrict__ B,float* __restrict__ C, int N)
 {
     const int idx    = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = blockDim.x * gridDim.x;
@@ -179,8 +183,7 @@ __global__ void vadd_grid_stride(const float* __restrict__ A, const float* __res
 //   - No runtime guarantee; can cause spills in heavy kernels.
 
 __global__ __launch_bounds__(256, 2)
-void vadd_launch_bounds(const float* __restrict__ A, const float* __restrict__ B,
-                        float* __restrict__ C, int N)
+void vadd_launch_bounds(const float* __restrict__ A, const float* __restrict__ B,float* __restrict__ C, int N)
 {
     const int idx    = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = blockDim.x * gridDim.x;
@@ -207,8 +210,7 @@ void vadd_launch_bounds(const float* __restrict__ A, const float* __restrict__ B
 // Disadvantages:
 //   - More registers, more code; nothing to gain once DRAM is saturated.
 
-__global__ void vadd_unroll4(const float* __restrict__ A, const float* __restrict__ B,
-                             float* __restrict__ C, int N)
+__global__ void vadd_unroll4(const float* __restrict__ A, const float* __restrict__ B,float* __restrict__ C, int N)
 {
     const int idx    = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = blockDim.x * gridDim.x;
@@ -234,8 +236,7 @@ __global__ void vadd_unroll4(const float* __restrict__ A, const float* __restric
 // SCALAR TAIL KERNEL (used by float4 variants 6, 7, 10, 11)
 // ============================================================
 
-__global__ void vadd_tail(const float* __restrict__ A, const float* __restrict__ B,
-                          float* __restrict__ C, int start, int N)
+__global__ void vadd_tail(const float* __restrict__ A, const float* __restrict__ B,float* __restrict__ C, int start, int N)
 {
     const int i = start + threadIdx.x;
     if (i < N) {
@@ -264,8 +265,7 @@ __device__ __forceinline__ float4 add4(const float4 a, const float4 b)
 // Disadvantages:
 //   - Three alignment requirements; tail handling (extra launch here).
 
-__global__ void vadd_float4(const float4* __restrict__ A, const float4* __restrict__ B,
-                            float4* __restrict__ C, int count)
+__global__ void vadd_float4(const float4* __restrict__ A, const float4* __restrict__ B,float4* __restrict__ C, int count)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < count) {
@@ -289,8 +289,7 @@ __global__ void vadd_float4(const float4* __restrict__ A, const float4* __restri
 //   - Highest register use (8 float4 = 32 registers of data); may lower
 //     occupancy; usually no gain once DRAM is saturated.
 
-__global__ void vadd_float4_unroll4(const float4* __restrict__ A, const float4* __restrict__ B,
-                                    float4* __restrict__ C, int count)
+__global__ void vadd_float4_unroll4(const float4* __restrict__ A, const float4* __restrict__ B,float4* __restrict__ C, int count)
 {
     const int idx    = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = blockDim.x * gridDim.x;
@@ -536,6 +535,156 @@ __global__ void vadd_inplace(float* A, const float* __restrict__ B, int N)
 }
 
 
+// =============================================================
+// ------------------------------------------------------------
+// Vectorized + unrolled kernel. U = float4 vectors per thread per iteration.
+// Requires A, B, C 16-byte aligned (checked on the host).
+// ------------------------------------------------------------
+//==============================================================
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <algorithm>
+
+__device__ __forceinline__ float4 add4(const float4 a, const float4 b)
+{
+    return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+}
+
+// =====================================================================
+// Kernel: float4 + unroll x4
+// =====================================================================
+__global__ void vadd_float4_unroll4(const float* __restrict__ A,const float* __restrict__ B,float* __restrict__ C,long long N)                  // NEW: long long instead int
+{
+    const float4* A4 = reinterpret_cast<const float4*>(A);
+    const float4* B4 = reinterpret_cast<const float4*>(B);
+    float4* C4 = reinterpret_cast<float4*>(C);
+
+    const long long count  = N / 4;                // عدد الـ float4 الكاملة
+    const long long idx    = (long long)blockIdx.x * blockDim.x + threadIdx.x;   // NEW: cast قبل الضرب
+    const long long stride = (long long)blockDim.x * gridDim.x;
+
+    long long v = idx;
+
+    // ---------- 1) Main loop: every loop 4 float4 = 16 float ----------
+    for (; v + 3 * stride < count; v += 4 * stride) {
+
+
+        const float4 a0 = A4[v];
+        const float4 b0 = B4[v];
+
+        const float4 a1 = A4[v + stride];
+        const float4 b1 = B4[v + stride];
+
+        const float4 a2 = A4[v + 2 * stride];
+        const float4 b2 = B4[v + 2 * stride];
+
+        const float4 a3 = A4[v + 3 * stride];
+        const float4 b3 = B4[v + 3 * stride];
+
+        C4[v]              = add4(a0, b0);
+        C4[v + stride]     = add4(a1, b1);
+        C4[v + 2 * stride] = add4(a2, b2);
+        C4[v + 3 * stride] = add4(a3, b3);
+    }
+
+    for (; v < count; v += stride) {
+        C4[v] = add4(A4[v], B4[v]);
+    }
+
+
+    const long long t = count * 4 + idx;           
+    if (t < N) {
+        C[t] = A[t] + B[t];
+    }
+}
+
+// =====================================================================
+// Fallback: لو الـ pointers مش aligned على 16 byte
+// =====================================================================
+__global__ void vadd_scalar(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ C,
+    long long N)
+{
+    const long long idx    = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long stride = (long long)blockDim.x * gridDim.x;
+
+    for (long long i = idx; i < N; i += stride) {
+        C[i] = A[i] + B[i];
+    }
+}
+
+// =====================================================================
+// Host: بيختار الـ kernel وحجم الـ grid
+// =====================================================================
+cudaError_t vector_add(const float* A, const float* B, float* C,long long N, cudaStream_t stream = 0)
+{
+    if (N <= 0) return cudaSuccess;
+
+    const int threads = 256;
+
+    // (أ) عدد الـ SMs في الكارت
+    int dev = 0, numSMs = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&numSMs, cudaDevAttrMultiProcessorCount, dev);
+
+    // (ب) هل الـ 3 pointers aligned على 16 byte؟
+    const bool aligned =
+        (reinterpret_cast<uintptr_t>(A) % 16 == 0) &&
+        (reinterpret_cast<uintptr_t>(B) % 16 == 0) &&
+        (reinterpret_cast<uintptr_t>(C) % 16 == 0);
+
+    if (aligned) {
+        // كام block يقدر يعيش على الـ SM مرة واحدة
+        int blocksPerSM = 0;
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocksPerSM, vadd_float4_unroll4, threads, 0);
+
+        long long fullGPU = (long long)numSMs * blocksPerSM;                // يملا الكارت بالظبط
+        long long needed  = std::max(1LL, (N / 4 + threads - 1) / threads); // لو N صغير
+        int blocks = (int)std::min(fullGPU, needed);
+
+        vadd_float4_unroll4<<<blocks, threads, 0, stream>>>(A, B, C, N);
+    }
+    else {
+        int blocksPerSM = 0;
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocksPerSM, vadd_scalar, threads, 0);
+
+        long long fullGPU = (long long)numSMs * blocksPerSM;
+        long long needed  = (N + threads - 1) / threads;
+        int blocks = (int)std::min(fullGPU, needed);
+
+        vadd_scalar<<<blocks, threads, 0, stream>>>(A, B, C, N);
+    }
+
+    return cudaGetLastError();    // من غير cudaDeviceSynchronize
+}
+// ------------------------------------------------------------
+// Library-style entry point: any N, any alignment, any stream.
+// Asynchronous: does NOT synchronize. Returns the launch error.
+// ------------------------------------------------------------
+cudaError_t vector_add(const float* A, const float* B, float* C, long long N, cudaStream_t stream = 0)
+{
+    if (N <= 0) return cudaSuccess;
+    constexpr int THREADS = 256, U = 4;
+
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(B) |
+          reinterpret_cast<uintptr_t>(C)) & 15) == 0;
+
+    if (aligned) {
+        static const int full = fill_gpu_blocks(vadd_vec4_unroll<U>, THREADS);
+        const long long need  = std::max(1LL, ((N >> 2) + THREADS - 1) / THREADS);
+        const int blocks      = (int)std::min<long long>(full, need);   // small N → fewer blocks
+        vadd_vec4_unroll<U><<<blocks, THREADS, 0, stream>>>(A, B, C, N);
+    } else {
+        static const int full = fill_gpu_blocks(vadd_scalar, THREADS);
+        const long long need  = (N + THREADS - 1) / THREADS;
+        const int blocks      = (int)std::min<long long>(full, need);
+        vadd_scalar<<<blocks, THREADS, 0, stream>>>(A, B, C, N);
+    }
+    return cudaGetLastError();
+}
 // ============================================================
 // HOST UTILITIES
 // ============================================================
