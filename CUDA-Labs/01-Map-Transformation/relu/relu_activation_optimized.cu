@@ -526,6 +526,56 @@ __global__ void relu_bf16x2(const __nv_bfloat16* __restrict__ X, __nv_bfloat16* 
 }
 
 
+
+//Float4 Vectorization + Manual Unrolling ×4 + Grid-Stride Loop
+
+__device__ __forceinline__
+float4 relu4(float4 x)
+{
+    return make_float4(
+        fmaxf(0.0f, x.x),
+        fmaxf(0.0f, x.y),
+        fmaxf(0.0f, x.z),
+        fmaxf(0.0f, x.w)
+    );
+}
+
+__global__ void relu_float4_unroll4(const float* __restrict__ input,float* __restrict__ output,int N)
+{
+    const float4* in4 =reinterpret_cast<const float4*>(input);
+    float4* out4 =reinterpret_cast<float4*>(output);
+    const int count = N / 4;
+    const int idx =blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride =blockDim.x * gridDim.x;
+    int v = idx;
+
+    // Float4 + Manual Unrolling x4
+    for (; v + 3 * stride < count; v += 4 * stride)
+    {
+        float4 x0 = in4[v];
+        float4 x1 = in4[v + stride];
+        float4 x2 = in4[v + 2 * stride];
+        float4 x3 = in4[v + 3 * stride];
+
+        out4[v]              = relu4(x0);
+        out4[v + stride]     = relu4(x1);
+        out4[v + 2 * stride] = relu4(x2);
+        out4[v + 3 * stride] = relu4(x3);
+    }
+
+    // Remaining float4 vectors
+    for (; v < count; v += stride)
+    {
+        out4[v] = relu4(in4[v]);
+    }
+
+    // Scalar tail
+    for (int k = count * 4 + idx; k < N; k += stride)
+    {
+        output[k] = fmaxf(0.0f, input[k]);
+    }
+}
+
 // ============================================================
 // HOST UTILITIES
 // ============================================================
