@@ -1,3 +1,34 @@
+Workload Distribution Techniques
+    Workload Distribution is the process of dividing and assigning computational tasks across GPU threads and blocks to achieve efficient parallel execution.
+1. Direct Indexing (One Element per Thread)
+    Each thread processes one element using its global thread index.
+2. Grid-Stride Loop
+    Each thread processes multiple elements by repeatedly advancing its index by the total number of threads in the grid.
+3. Thread Coarsening
+    Each thread processes multiple elements instead of processing only one element, increasing the amount of work performed by each thread.
+4. Vectorized Workload Distribution
+    Each thread processes multiple data elements using vectorized memory operations, such as float2 or float4, to improve memory access efficiency.
+5. Tiled Workload Distribution
+    The workload is divided into smaller data tiles, where each thread block processes a specific tile. Threads within a block can cooperate to process the tile, often using 
+    shared memory.
+6. Cyclic Distribution
+    Work is distributed cyclically among threads, where each thread processes elements separated by a fixed interval.
+7. Persistent Threads
+A limited number of thread blocks remain active and repeatedly process multiple tasks until all available work is completed.
+8. Dynamic Workload Distribution
+Threads dynamically acquire tasks during execution, often using atomic operations or work queues, rather than receiving all tasks through a fixed assignment.
+Summary
+Technique	                                    What it does
+Direct Indexing	Assigns one element to each thread.
+Grid-Stride Loop	            Assigns multiple elements to each thread using a fixed stride.
+Thread Coarsening	            Increases the amount of work performed by each thread.
+Vectorized Distribution	        Processes multiple data elements using vectorized operations.
+Tiled Distribution	            Divides the workload into smaller tiles assigned to thread blocks.
+Cyclic Distribution	            Distributes elements cyclically among threads.
+Persistent Threads	            Uses a limited number of persistent blocks to process multiple tasks.
+Dynamic Distribution	        Allows threads to acquire tasks dynamically during execution.
+Important: These techniques are not mutually exclusive. They can be combined depending on the workload, memory access pattern, GPU architecture, and performance requirements.
+
 Parallel Programming Patterns:
 1. Transformation (Map)
     Definition:  Transformation means applying the same operation to each element in an array. Each thread processes one or more elements independently.
@@ -345,8 +376,7 @@ Important CUDA synchronization technique
                 3. Each block writes one partial sum.
                 4. A later stage combines the partial sums.
                 This significantly reduces the number of global atomic operations or eliminates them entirely when using a multi-stage approach.
-
-            Problem 3: Global Synchronization
+       Problem 3: Global Synchronization
                 CUDA provides:
                     __syncthreads();
                     This synchronizes threads within the same block.
@@ -358,8 +388,7 @@ Important CUDA synchronization technique
                         2. The second kernel reduces the partial sums.
                         3. Additional stages can be used if the number of partial results is still large.
                     When kernels are launched in the same CUDA stream, execution ordering ensures that the second kernel runs after the first kernel completes.
-
-            Problem 4: Memory Bandwidth
+       Problem 4: Memory Bandwidth
                 Reduction performs relatively little arithmetic compared with the amount of data it reads.
                 For a float array:
                     - Each element requires 4 bytes.
@@ -463,7 +492,8 @@ Important CUDA synchronization technique
                 - Warp shuffle is not a general replacement for all synchronization operations.
             When multiple warps participate in a block, an additional method is needed to combine their results.
 
-        Strategy 4: Hybrid Reduction
+        Strategy 4: Hybrid Reduction   if Block had 256 Threads:      256 / 32 = 8 Warps
+
             This combines:
                     Warp Shuffle + Shared Memory
                     It is a common and important design for efficient block-level reduction.
@@ -513,6 +543,13 @@ Important CUDA synchronization technique
                     - Higher register usage may reduce occupancy.
                     - Grid and block sizes must be tuned experimentally.
                     Grid-stride loops are a workload distribution strategy, not a guaranteed performance improvement.
+        Challenge	                                                Cause	                                    Solution / Consideration
+        Register Pressure	Processing too many elements per thread can increase register usage.	Control the amount of local work per thread and inspect register usage.
+        Reduced Occupancy	High register usage may limit the number of active warps per SM.	    Tune the workload and block configuration to balance register usage and occupancy.
+        Poor Grid Configuration	An unsuitable number of blocks or threads may lead to inefficient GPU utilization.	Experiment with different grid and block sizes.
+        Load Imbalance	Threads may execute different numbers of loop iterations, especially for irregular workloads.	Choose a suitable grid size and workload distribution.
+        Memory Access Efficiency	An unsuitable access pattern may reduce memory coalescing.	        Examine memory access patterns and preserve coalesced accesses where possible.
+
         Strategy 7: Vectorized Loads
                 A thread can load multiple values together instead of loading one scalar at a time.
                 For example, using float4:
