@@ -181,12 +181,11 @@ __global__ void reduce_atomic_naive(const float* __restrict__ in, float* __restr
 //   - Divergence + modulo; half the threads idle from the first step.
 //   - Multi-pass: 3 kernel launches for N = 16M (16M -> 65536 -> 256 -> 1).
 
-__global__ void __launch_bounds__(BLOCK)
-reduce_interleaved_divergent(const float* __restrict__ in, float* __restrict__ out, int n)
+__global__ void __launch_bounds__(BLOCK)reduce_interleaved_divergent(const float* __restrict__ in, float* __restrict__ out, int n)
 {
     __shared__ float s[BLOCK];
-    const int tid = threadIdx.x;
-    const int i   = blockIdx.x * BLOCK + tid;
+    const int tid = threadIdx.x;                    // number if threads inside block
+    const int i   = blockIdx.x * BLOCK + tid;       // global index (wgich element the threead will read)
 
     s[tid] = (i < n) ? in[i] : 0.0f;
     __syncthreads();
