@@ -1,4 +1,32 @@
+# --- personal files (kept from the original .gitignore) ---
 CUDA Python
-
 Mohamed_Elshrbeny_CV_Security_AI_Benchmarking.pdf
 Formal Portrait of Bearded Man.png
+
+# --- build outputs ---
+build/
+build-*/
+cmake-build-*/
+out/
+*.o
+*.obj
+*.a
+*.so
+*.exe
+*.ptx
+*.cubin
+*.fatbin
+
+# --- profiler reports (commit summaries, not raw reports) ---
+*.ncu-rep
+*.nsys-rep
+*.qdrep
+*.sqlite
+
+# --- editors / OS ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+__pycache__/
+.ipynb_checkpoints/

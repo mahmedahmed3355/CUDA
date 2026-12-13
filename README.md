@@ -1,26 +1,64 @@
-# CUDA — Programming & GPU Performance Engineering
+# CUDA Kernel Labs
 
-A practical repository for CUDA C++, parallel algorithms, GPU optimization,
-correctness testing, benchmarking, and profiling.
+Hand-optimized CUDA C++ kernels organized by parallel pattern. Each program implements one
+application several ways, from a naive baseline to advanced strategies, validates every
+strategy against a CPU reference, and prints its time, bandwidth or FLOP/s.
 
-## Main areas
+> **Status:** sources complete for Map, Reduction, Scan, Stencil and SGEMM.
+> Measured results are being collected; a number appears in this README only after it
+> was measured on the GPU named next to it.
 
-- `docs/` — study notes and conceptual documentation.
-- `parallel-algorithms/` — applications organized by parallel algorithm pattern.
-- `memory-optimization/` — memory access and memory hierarchy techniques.
-- `execution-optimization/` — execution, synchronization, streams, fusion, and occupancy.
-- `benchmarks/` — benchmark harnesses and measured results.
-- `profiling/` — profiling workflows and analysis.
-- `resources/` — roadmap, glossary, and references.
+## What is inside
 
-## Parallel algorithm workflow
+| Pattern | Applications | Folder |
+| --- | --- | --- |
+| Map | vector add (memory and concurrency variants), ReLU, GELU, sigmoid, SAXPY, INT8 quantization, RGB to gray, data-layout challenges | [`labs/01-map`](labs/01-map) |
+| Reduction | sum, max/min, argmax, dot, L2 norm, count/any/all, mean/variance, row/column sum, absmax, softmax, LayerNorm/RMSNorm, cross-entropy | [`labs/02-reduction`](labs/02-reduction) |
+| Scan | prefix sum, custom operators, compaction, variable-length output, segmented scan, radix sort, CSR construction, histogram CDF, RLE, top-p sampling, MoE routing, selective scan (Mamba) | [`labs/03-scan`](labs/03-scan) |
+| Stencil | 1D, 2D convolution, separable convolution, Jacobi heat, 3D 7-point, high-order 3D, FDTD, Game of Life, red-black Gauss-Seidel, causal conv1d | [`labs/04-stencil`](labs/04-stencil) |
+| GEMM | SGEMM: naive to warptiling with double buffering, vs cuBLAS | [`labs/05-gemm`](labs/05-gemm) |
 
-Each pattern gets its own directory. Add applications, implementations, tests,
-and benchmarks as the work progresses. Keep baseline and optimized variants
-separate so performance comparisons remain meaningful.
+Study notes (GPU architecture, memory hierarchy, concurrency, profiling) are in [`docs/`](docs).
+
+## Build and run
+
+Requirements: CUDA Toolkit 12.x, CMake 3.24+, an NVIDIA GPU (compute capability 7.0+).
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+./build/bin/stencil3d_7pt_optimized          # run one lab
+bash scripts/run_all.sh                       # run all, save results per GPU
+bash scripts/run_all.sh stencil               # only programs whose name contains "stencil"
+```
+
+### On Google Colab (free GPU)
+
+```bash
+!git clone https://github.com/mahmedahmed3355/CUDA.git && cd CUDA && bash scripts/run_all.sh
+```
+
+## Results
+
+| Lab | Best strategy | GPU | Time | Achieved | % of peak / of library |
+| --- | --- | --- | --- | --- | --- |
+| _to be measured_ | | | | | |
+
+Raw outputs, with the GPU, driver and CUDA version, are saved in [`benchmarks/results/`](benchmarks/results).
 
 ## Benchmarking policy
 
-Record the GPU model, CUDA Toolkit/compiler version, compiler flags, input sizes,
-measurement method, and correctness validation with every reported result.
-Do not label estimated performance as measured performance.
+- Every result records the GPU model, CUDA toolkit, driver, compiler flags, input size and timing method.
+- Correctness is checked against a CPU reference before any time is reported.
+- One optimization is changed at a time when measuring its effect.
+- Estimated or theoretical performance is never labeled as measured.
+
+## How this repository was built
+
+The reference implementations were developed with the help of an AI assistant and then
+built, run, profiled and analyzed by me; the analysis and measured numbers in each lab's
+README are my own.
+
+## License
+
+See [`LICENSE`](LICENSE).
