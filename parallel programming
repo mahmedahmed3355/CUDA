@@ -765,12 +765,6 @@ Important CUDA synchronization technique
                 Vectorized Loads	                    Memory instruction efficiency
                 Tiled Distribution	                    Data locality and reuse
 
-
-
-
-
-
-
 3. Prefix Sum (Scan)
     Definition:  Prefix Sum calculates the cumulative sum of elements. Each output element contains the sum of all previous elements, including the current one.
     Example:    Input:  [2, 3, 4, 1]        Output: [2, 5, 9, 10]
