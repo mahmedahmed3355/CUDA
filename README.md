@@ -4,7 +4,7 @@ Hand-optimized CUDA C++ kernels organized by parallel pattern. Each program impl
 application several ways, from a naive baseline to advanced strategies, validates every
 strategy against a CPU reference, and prints its time, bandwidth or FLOP/s.
 
-> **Status:** sources complete for Map, Reduction, Scan, Stencil and SGEMM.
+> **Status:** sources complete for Map, Reduction, Scan, Stencil, SGEMM, Histogram and Gather & Scatter.
 > Measured results are being collected; a number appears in this README only after it
 > was measured on the GPU named next to it.
 
@@ -17,6 +17,8 @@ strategy against a CPU reference, and prints its time, bandwidth or FLOP/s.
 | Scan | prefix sum, custom operators, compaction, variable-length output, segmented scan, radix sort, CSR construction, histogram CDF, RLE, top-p sampling, MoE routing, selective scan (Mamba) | [`labs/03-scan`](labs/03-scan) |
 | Stencil | 1D, 2D convolution, separable convolution, Jacobi heat, 3D 7-point, high-order 3D, FDTD, Game of Life, red-black Gauss-Seidel, causal conv1d | [`labs/04-stencil`](labs/04-stencil) |
 | GEMM | SGEMM: naive to warptiling with double buffering, vs cuBLAS | [`labs/05-gemm`](labs/05-gemm) |
+| Histogram | 256-bin, RGB, small-bin (ballot/SWAR), float/weighted, token counts, large-bin (cluster DSMEM), joint histogram + mutual information, per-tile + CLAHE, INT8 calibration (KL), spatial binning (cell lists) | [`labs/06-histogram`](labs/06-histogram) |
+| Gather & Scatter | gather, scatter, scatter-reduce (index_add), embedding lookup/bag, embedding backward, paged KV cache, MoE dispatch/combine, image remap (texture), GNN aggregation (push vs pull), transpose / AoS-SoA / head permute | [`labs/07-gather-scatter`](labs/07-gather-scatter) |
 
 Study notes (GPU architecture, memory hierarchy, concurrency, profiling) are in [`docs/`](docs).
 

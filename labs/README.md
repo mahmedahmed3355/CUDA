@@ -20,3 +20,5 @@ binaries land in `build/bin/`, named after the source file.
 | [`03-scan`](03-scan) | Scan (prefix sum) and its applications |
 | [`04-stencil`](04-stencil) | Stencil and convolution |
 | [`05-gemm`](05-gemm) | Matrix multiplication |
+| [`06-histogram`](06-histogram) | Histogram and atomics |
+| [`07-gather-scatter`](07-gather-scatter) | Gather, scatter and data movement |
