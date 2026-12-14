@@ -22,3 +22,4 @@ binaries land in `build/bin/`, named after the source file.
 | [`05-gemm`](05-gemm) | Matrix multiplication |
 | [`06-histogram`](06-histogram) | Histogram and atomics |
 | [`07-gather-scatter`](07-gather-scatter) | Gather, scatter and data movement |
+| [`08-compaction`](08-compaction) | Compaction (filtering) and work queues |

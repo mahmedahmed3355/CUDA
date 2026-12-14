@@ -4,7 +4,7 @@ Hand-optimized CUDA C++ kernels organized by parallel pattern. Each program impl
 application several ways, from a naive baseline to advanced strategies, validates every
 strategy against a CPU reference, and prints its time, bandwidth or FLOP/s.
 
-> **Status:** sources complete for Map, Reduction, Scan, Stencil, SGEMM, Histogram and Gather & Scatter.
+> **Status:** sources complete for Map, Reduction, Scan, Stencil, SGEMM, Histogram, Gather & Scatter and Compaction.
 > Measured results are being collected; a number appears in this README only after it
 > was measured on the GPU named next to it.
 
@@ -19,6 +19,7 @@ strategy against a CPU reference, and prints its time, bandwidth or FLOP/s.
 | GEMM | SGEMM: naive to warptiling with double buffering, vs cuBLAS | [`labs/05-gemm`](labs/05-gemm) |
 | Histogram | 256-bin, RGB, small-bin (ballot/SWAR), float/weighted, token counts, large-bin (cluster DSMEM), joint histogram + mutual information, per-tile + CLAHE, INT8 calibration (KL), spatial binning (cell lists) | [`labs/06-histogram`](labs/06-histogram) |
 | Gather & Scatter | gather, scatter, scatter-reduce (index_add), embedding lookup/bag, embedding backward, paged KV cache, MoE dispatch/combine, image remap (texture), GNN aggregation (push vs pull), transpose / AoS-SoA / head permute | [`labs/07-gather-scatter`](labs/07-gather-scatter) |
+| Compaction | stream compaction, stable 2/3-way partition, nonzero/argwhere, unique/dedup (hash, bitmap), dense-to-CSR + 2:4 sparsity, box NMS, point-cloud filtering, BFS frontier queues, unpad/pad (varlen), active-set compaction | [`labs/08-compaction`](labs/08-compaction) |
 
 Study notes (GPU architecture, memory hierarchy, concurrency, profiling) are in [`docs/`](docs).
 
