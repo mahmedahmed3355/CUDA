@@ -4,7 +4,7 @@ Hand-optimized CUDA C++ kernels organized by parallel pattern. Each program impl
 application several ways, from a naive baseline to advanced strategies, validates every
 strategy against a CPU reference, and prints its time, bandwidth or FLOP/s.
 
-> **Status:** sources complete for Map, Reduction, Scan, Stencil, SGEMM, Histogram, Gather & Scatter, Compaction and Sort.
+> **Status:** sources complete for Map, Reduction, Scan, Stencil, SGEMM, Histogram, Gather & Scatter, Compaction, Sort and Merge.
 > Measured results are being collected; a number appears in this README only after it
 > was measured on the GPU named next to it.
 
@@ -21,6 +21,7 @@ strategy against a CPU reference, and prints its time, bandwidth or FLOP/s.
 | Gather & Scatter | gather, scatter, scatter-reduce (index_add), embedding lookup/bag, embedding backward, paged KV cache, MoE dispatch/combine, image remap (texture), GNN aggregation (push vs pull), transpose / AoS-SoA / head permute | [`labs/07-gather-scatter`](labs/07-gather-scatter) |
 | Compaction | stream compaction, stable 2/3-way partition, nonzero/argwhere, unique/dedup (hash, bitmap), dense-to-CSR + 2:4 sparsity, box NMS, point-cloud filtering, BFS frontier queues, unpad/pad (varlen), active-set compaction | [`labs/08-compaction`](labs/08-compaction) |
 | Sort | block sort (networks), LSD radix sort, merge sort (merge path), bitonic sort, key encoding (float/desc/composite), segmented sort, top-k (radix select), argsort, GROUP BY (sort vs hash), counting sort | [`labs/09-sort`](labs/09-sort) |
+| Merge | merge path, stable key-value merge, set operations, sorted search (Eytzinger, merge-based), k-way merge, sort-merge join, sparse vector ops, sorted insert/delete (LSM), load-balanced search, co-rank selection | [`labs/10-merge`](labs/10-merge) |
 
 Study notes (GPU architecture, memory hierarchy, concurrency, profiling) are in [`docs/`](docs).
 
