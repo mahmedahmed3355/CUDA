@@ -25,3 +25,4 @@ binaries land in `build/bin/`, named after the source file.
 | [`08-compaction`](08-compaction) | Compaction (filtering) and work queues |
 | [`09-sort`](09-sort) | Sorting and selection |
 | [`10-merge`](10-merge) | Merging, merge path and its applications |
+| [`11-tensor-core-attention`](11-tensor-core-attention) | Tensor cores and attention |
