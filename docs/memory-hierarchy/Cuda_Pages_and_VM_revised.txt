@@ -299,6 +299,17 @@ Virtual Address
                 3️⃣  (Who interacts with it)
                         ( MMU , Load/Store Units)    CUDA Driver
 
+
+    Term	                        Meaning
+    L1 TLB	                    First-level translation cache
+    L2 TLB	                    Larger second-level translation cache
+    TLB Entry	                Cached address translation
+    TLB Reach	                Total virtual memory coverage
+    TLB Hit	                    Translation found in TLB
+    TLB Miss	                Translation not found in searched TLB level
+    Page Table Walk	            Process of finding translation in page tables
+    Spatial Locality	        Accessing nearby addresses
+    Temporal Locality	        Reusing recently accessed data
 ------------------------------------------------------------------------------------------------------------------------
 [1.3] Physical structure of an address & Page Table Entry bits
 ------------------------------------------------------------------------------------------------------------------------
@@ -1024,6 +1035,8 @@ in the cpu the page is collerabtion between Os and CPU MMU:
                 The CPU sends only one transfer command (single driver launch call) to the DMA engine.
                 The DMA engine takes this table and pulls all these pages in one large trip through PCIe (called a burst transfer) and throws them into the VRAM.
            💡 Here's where it happens: between the host system RAM (pinned pages) and the VRAM via the DMA engine.
+              Burst Transfer: A data transfer technique in which multiple consecutive data units are transferred in a single continuous or closely grouped transaction, 
+                                reducing communication overhead and improving bus utilization.
            ⚠️ In practice YOU must batch: pack the pieces into one contiguous pinned buffer and issue one cudaMemcpyAsync, use cudaMemcpy2DAsync for strided pieces,
               or (newer CUDA 12.x) cudaMemcpyBatchAsync to submit many copies in one call. The driver does not merge 1000 separate cudaMemcpy calls for you.  ✏️
     2️⃣ Second stage: The GPU itself (Device / Global Memory Level)
