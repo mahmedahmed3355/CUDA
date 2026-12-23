@@ -1,3 +1,79 @@
+CUDA Execution & Memory Hierarchy — Master Summary
+    1. The Hierarchy (execution ↔ memory scope)
+            Grid        (all blocks)      → Global / L2
+              Block     (≤1024 threads)   → Shared / L1    [Tile lives here]
+                Warp    (32 threads)      → Registers + coalesced global
+                  Thread                  → Registers (+ Local spill)
+        Scope rule: Registers = per-thread · 
+                    Shared = per-block · 
+                    Global = per-grid.
+
+    2. Each component — what it handles + its optimizations
+
+        Component	                                        What it deals with	                                                Key optimizations
+        Thread	                            Its own registers; one data element (or more)	                                    Keep register count low; 
+                                                                                                                                avoid local-memory spills; 
+                                                                                                                                grid-stride (1 thread → many elements)
+
+        Warp (32)	                        Registers of its 32 threads;global access pattern	
+                                                                                                                                Avoid divergence (uniform branches); 
+                                                                                                                                coalescing (thread i → address i); 
+                                                                                                                                warp shuffle (__shfl_down_sync) for intra-warp 
+                                                                                                                                reduce without shared
+
+        Register	                        Fastest on-chip, thread-private scalars	                                            Keep hot values here; #pragma unroll; 
+                                                                                                                                register blocking; watch occupancy 
+                                                                                                                                (too many regs → fewer active warps)
+
+        Block / Tile	                    Shared memory; cooperation among its threads	                                    Tiling (load a tile once, reuse);
+                                                                                                                                 __syncthreads(); avoid bank conflicts 
+                                                                                                                                (pad to [N+1]); double buffering
+
+        Shared memory	                    Per-block scratchpad (~100× faster than global)	                                    Tiling, bank-conflict padding, 
+                                                                                                                                reuse before touching global; 
+                                                                                                                                configure L1/shared split
+
+        L1 cache	                        Per-SM cache of global/local (shares HW with shared)	                            Exploit spatial/temporal locality; tune carveout
+
+        L2 cache	                        Device-wide cache of global for all SMs	                                            Reuse data across blocks; 
+                                                                                                                                access patterns that hit L2; (Ampere+) 
+                                                                                                                                L2 residency control
+
+        Global memory	                    DRAM; all threads; host↔device bridge; large & slow	                                Coalescing, vectorized loads (float4), 
+                                                                                                                                minimize transfers, pinned host mem, prefetch, 
+                                                                                                                                16-byte alignment
+        Grid	                            Global memory; spans all blocks	                                                    Grid-stride loop (any N + reuse); 
+                                                                                                                                launch enough blocks for occupancy
+    3. Natural sequence of operations (a typical kernel)
+        1. Host allocates + copies data  →  Global        (cudaMemcpy H2D)
+        2. Launch kernel (grid of blocks)
+        3. Each thread computes its global index
+        4. Coalesced load  Global → Shared (tile) / Registers
+        5. __syncthreads()                              (if using shared)
+        6. Compute in Registers (reusing shared tiles)
+        7. __syncthreads()
+        8. Write results  Registers → Global
+        9. Copy results back                             (cudaMemcpy D2H)
+
+    4. How data flows (where → where)
+        Host RAM
+          │  PCIe / DMA   (pinned = direct & async)
+          ▼
+        Global (DRAM)  ──►  L2  ──►  L1  ──►  Shared / Registers
+          ▲                                      │
+          │                                   COMPUTE (in registers)
+          └──────────────  results written back ─┘
+
+    5. Golden rules
+        • Touch global as little as possible — load once (coalesced), work in shared/registers, write once.
+        • Coalesce + vectorize (float4) your global accesses.
+        • No warp divergence; use sequential addressing / shuffles in reductions.
+        • Pad shared memory to kill bank conflicts.
+        • Tile to reuse data; grid-stride to cover any N.
+        • Balance registers/shared vs occupancy.
+
+
+
 Workload Distribution Techniques
     Workload Distribution is the process of dividing and assigning computational tasks across GPU threads and blocks to achieve efficient parallel execution.
 1. Direct Indexing (One Element per Thread)
